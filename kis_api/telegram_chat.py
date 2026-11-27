@@ -170,13 +170,463 @@ def _stop_preview():
     return out
 
 
+def send_long(chat_id, lines, limit=3800):
+    """줄 목록을 텔레그램 길이 제한(4096자) 안쪽으로 나눠 여러 메시지로 보낸다."""
+    buf = ""
+    for ln in lines:
+        if buf and len(buf) + len(ln) + 1 > limit:
+            send_message(chat_id, buf)
+            buf = ""
+        buf = f"{buf}\n{ln}" if buf else ln
+    if buf:
+        send_message(chat_id, buf)
+
+
+def _latest_ai_map(today, max_files=15):
+    """종목별 가장 최근 AI 평가 {code: (date, result)}. 오늘은 results_all + results(큐 우선), 이전은 날짜별 results_all."""
+    import glob
+    out = {}
+    files = sorted(glob.glob(os.path.join(LOG_DIR, "*_claude_results_all.json")), reverse=True)[:max_files]
+    q = os.path.join(LOG_DIR, f"{today}_claude_results.json")
+    # 오래된 것부터 덮어써서 최신이 남게 — 오늘 큐(results.json)가 마지막
+    for fp in list(reversed(files)) + ([q] if os.path.exists(q) else []):
+        d = os.path.basename(fp)[:8]
+        try:
+            with open(fp, encoding="utf-8-sig") as f:
+                data = json.loads(f.read())
+        except Exception:
+            continue
+        data = data.get("results", []) if isinstance(data, dict) else data
+        for r in data or []:
+            if not isinstance(r, dict) or r.get("claude_score") in (None, ""):
+                continue
+            c = str(r.get("code", "")).split(".")[0].strip().zfill(6)
+            if c:
+                out[c] = (d, r)
+    return out
+
+
+def _fmt_man(v):
+    """원 → 만원 단위 문자열(부호 유지)."""
+    return f"{v / 10000:,.0f}만"
+
+
+def _portfolio_report():
+    """(2026-11-24) /현황: 보유종목 현황(수량·평단·현재가·손익·비중) + 점수(V3 현재·평활·AI)·매도/매수 상태.
+       반환 = 줄 목록, 잔고 조회 실패 시 None."""
+    tm = None
+    for i in range(3):                              # kt00018 유량(429) 대비 짧게 재시도
+        tm = kiwoom_trading.fetch_holdings_tranche_map()
+        if tm is not None:
+            break
+        time.sleep(1.5 * (i + 1))
+    if tm is None:
+        return None
+    now = datetime.now()
+    today = now.strftime("%Y%m%d")
+    time.sleep(0.3)
+    total = kiwoom_trading.fetch_total_assets()
+    time.sleep(0.3)
+    cash = kiwoom_trading.fetch_order_cash()
+
+    names = {}
+    try:
+        with open(os.path.join(LOG_DIR, "stock_master.json"), encoding="utf-8") as f:
+            names = {c: str((v or {}).get("name") or "") for c, v in (json.load(f).get("stocks") or {}).items()}
+    except Exception:
+        pass
+    plan = {}
+    try:
+        with open(os.path.join(LOG_DIR, f"{today}_autobuy_plan.json"), encoding="utf-8") as f:
+            plan = json.load(f) or {}
+    except Exception:
+        pass
+    targets = plan.get("targets") or {}
+    held_note = plan.get("held") or {}
+    sm = get_smoothed_scores()
+    ai = _latest_ai_map(today)
+    stop_on = sell_strategy_b.stop_enabled()
+    thr = SMOOTH_THRESH
+
+    rows = []
+    for code, ps in tm.items():
+        qty = sum(p["qty"] for p in ps)
+        if qty <= 0:
+            continue
+        pur = sum(p.get("purchase_amount") or p["qty"] * p["avg_buy_price"] for p in ps)
+        avg = pur / qty
+        cur = max((p.get("cur_price", 0) or 0) for p in ps)
+        ev = cur * qty if cur > 0 else pur
+        crd = sum(p["qty"] for p in ps if p.get("crd_type") in ("01", "03"))
+        dam = sum(p["qty"] for p in ps if p.get("crd_type") == "08")
+        name = names.get(code) or next((p["name"] for p in ps if p.get("name")), "") or code
+        rows.append(dict(code=code, name=name, qty=qty, avg=avg, cur=cur, pur=pur, ev=ev, crd=crd, dam=dam))
+    if not rows:
+        return [f"📭 보유종목이 없습니다. ({now:%m/%d %H:%M})"]
+    rows.sort(key=lambda r: -r["ev"])
+
+    tot_ev = sum(r["ev"] for r in rows)
+    tot_pur = sum(r["pur"] for r in rows)
+    pl = tot_ev - tot_pur
+    # 비중 분모 = 오늘 plan 기준 총자산(목표 비중·1%p 추가매수 판정과 같은 기준), 없으면 지금 총자산
+    denom = int(plan["base"]) if plan.get("base") else (total if total and total > 0 else None)
+    lines = [f"📊 보유 현황 ({now:%m/%d %H:%M}) · {len(rows)}종목"
+             + (f" (신용 {sum(1 for r in rows if r['crd'])})" if any(r["crd"] for r in rows) else "")]
+    lines.append(f"총자산 {_fmt_man(total)}원" if total else "총자산 조회 실패")
+    lines.append(f"주식평가 {_fmt_man(tot_ev)}원 · 평가손익 {pl / 10000:+,.0f}만원"
+                 f" ({(pl / tot_pur * 100) if tot_pur else 0:+.1f}%)")
+    if cash is not None:
+        lines.append(f"주문가능현금 {_fmt_man(cash)}원")
+    if plan.get("base"):
+        lines.append(f"매수 기준 총자산 {_fmt_man(int(plan['base']))}원 (오늘 plan)")
+    try:
+        if not trade_switches.get("buy"):
+            lines.append("⏸️ 자동매수 일시정지 중 (/매수재개)")
+    except Exception:
+        pass
+    lines.append("")
+
+    flag_cnt = {"sell": 0, "warn": 0, "stop": 0}
+    for i, r in enumerate(rows, 1):
+        code = r["code"]
+        rt = (r["cur"] / r["avg"] - 1) if r["avg"] > 0 and r["cur"] > 0 else None
+        wt = f"{r['ev'] / denom * 100:.1f}%" if denom else "-"
+        kind = []
+        if r["crd"]:
+            kind.append(f"신용 {r['crd']:,}")
+        if r["dam"]:
+            kind.append(f"담보 {r['dam']:,}")
+        kind_s = f" ({' · '.join(kind)})" if kind else ""
+
+        info = sm.get(code) or {}
+        raw, smv = info.get("raw"), info.get("smoothed")
+        t = targets.get(code) or {}
+        if raw is None and t.get("score100") is not None:
+            raw = float(t["score100"]) / 100
+        flags = []
+        if smv is not None and smv < thr:
+            streak = info.get("below_days", 0) + 1
+            if streak >= SMOOTH_CONFIRM:
+                flags.append(f"🚨 매도구간({streak}일)"); flag_cnt["sell"] += 1
+            else:
+                flags.append(f"⚠️ 평활<{thr * 100:.0f}({streak}일)"); flag_cnt["warn"] += 1
+        if raw is not None and raw < 0:
+            flags.append("🚨 점수<0")
+        if (stop_on and rt is not None and rt <= sell_strategy_b.STOP_PCT
+                and (raw is None or raw < sell_strategy_b.STOP_SCORE_KEEP)):
+            flags.append("🛑 손절대상"); flag_cnt["stop"] += 1
+        sc = f"점수 {raw * 100:.1f}" if raw is not None else "점수 -"
+        sc += f" · 평활 {smv * 100:.1f}" if smv is not None else " · 평활 -"
+
+        a = ai.get(code)
+        if a:
+            d, ar = a
+            rec = str(ar.get("recommendation", "")).upper()
+            op = ("강력매수" if rec == "BUY" and ar.get("grade") == "강력매수"
+                  else {"BUY": "매수", "HOLD": "관망", "AVOID": "회피"}.get(rec, ar.get("grade") or rec))
+            try:
+                asc = f"{float(ar.get('claude_score')):.0f}"
+            except (TypeError, ValueError):
+                asc = str(ar.get("claude_score"))
+            ai_s = f"AI {asc} {op}" + ("" if d == today else f"({d[4:6]}/{d[6:]})")
+        else:
+            ai_s = "AI -"
+
+        if t:
+            buy_s = f"목표 {t.get('alloc', 0):g}%" + (" 신용" if t.get("credit") else "")
+            if (t.get("target_qty") or 0) > r["qty"]:
+                buy_s += f" · 목표까지 {t['target_qty'] - r['qty']:,}주"
+        else:
+            buy_s = {"ai_hold": "AI 관망·회피 → 추가매수 없음", "prior_hold": "직전 AI 관망·회피 → 추가매수 없음",
+                     "wait": "정규장 재평가 대기", "below": "정규장 60점 미만 → 추가매수 없음",
+                     "lowheld": "40점 보조·보유 → 추가매수 없음"}.get(held_note.get(code), "")
+
+        lines.append(f"{i}. {r['name']}({code}) {r['qty']:,}주{kind_s}")
+        lines.append(f"   평단 {r['avg']:,.0f} → {r['cur']:,.0f}"
+                     + (f" ({rt * 100:+.1f}%)" if rt is not None else "")
+                     + f" · 평가 {_fmt_man(r['ev'])} · 비중 {wt}")
+        lines.append(f"   {sc} · {ai_s}" + (f"  {' '.join(flags)}" if flags else ""))
+        if buy_s:
+            lines.append(f"   {buy_s}")
+
+    lines.append("")
+    summ = []
+    if flag_cnt["sell"]:
+        summ.append(f"🚨 매도구간 {flag_cnt['sell']}")
+    if flag_cnt["warn"]:
+        summ.append(f"⚠️ 평활 경고 {flag_cnt['warn']}")
+    if flag_cnt["stop"]:
+        summ.append(f"🛑 손절대상 {flag_cnt['stop']}")
+    if summ:
+        lines.append(" · ".join(summ))
+    lines.append(f"※ 점수=V3 현재(×100) · 평활=3일 평균, 평활<{thr * 100:.0f}점 {SMOOTH_CONFIRM}거래일 연속 시 전량청산"
+                 + ("" if stop_on else " · 가격 손절 꺼짐"))
+    lines.append("※ 비중=평가금액÷" + ("매수 기준 총자산" if plan.get("base") else "총자산")
+                 + " · 목표=오늘 매수 plan 비중(신용 종목은 2배)")
+    return lines
+
+
+def _buy_resume_kick():
+    """(2026-11-20) 매수 재개: ① 재개 시각 기록(execution_monitor 가 이보다 새 plan 이 나올 때까지 매수 대기)
+       ② 오늘 기준 총자산(매수한도) 스냅샷을 치워 지금 값으로 다시 잡게 하고 ③ auto_buy 를 바로 실행해 plan 재산출.
+       반환 = 안내 줄 목록."""
+    import subprocess
+    today = datetime.now().strftime("%Y%m%d")
+    log_dir = os.path.join(PROJECT_DIR, "logs")
+    now = datetime.now()
+    rz = os.path.join(log_dir, f"{today}_buy_resume.json")
+    tmp = rz + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"ts": time.time(), "at": now.strftime("%H:%M:%S")}, f)
+    os.replace(tmp, rz)
+    out = []
+    bp = os.path.join(log_dir, f"{today}_autobuy_base.json")
+    try:
+        with open(bp, encoding="utf-8") as f:
+            old = int((json.load(f) or {}).get("base") or 0)
+        os.replace(bp, bp + f".bak_resume_{now.strftime('%H%M%S')}")
+        out.append(f"  · 이전 매수한도(기준 총자산) {old:,}원 → 지금 총자산으로 재산정")
+    except FileNotFoundError:
+        out.append("  · 매수한도(기준 총자산)를 지금 총자산으로 산정")
+    except Exception as e:
+        out.append(f"  ⚠️ 기준 총자산 파일 처리 실패({e}) — 기존 한도로 재산출")
+    try:
+        after = ["--after"] if kiwoom_trading.is_nxt_after_buy_window() else []   # 장후 NXT 창이면 장후 plan 으로
+        subprocess.Popen([sys.executable, os.path.join(PROJECT_DIR, "auto_buy.py")] + after, cwd=PROJECT_DIR,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out.append("  · 매수 plan 재산출 시작 — 새 plan 이 나오면(보통 1분 이내) 매수가능금액을 비중대로 재배분해 매수")
+    except Exception as e:
+        out.append(f"  ⚠️ plan 재산출 실행 실패({e}) — 다음 정기 갱신(10분 이내)부터 매수")
+    return out
+
+
+# ── (2026-11-27) 출금 계산: /출금계산 N [목표담보비율] — 계산만, 주문 없음(kis_api/withdraw_calc.py) ──
+def _withdraw_command(args):
+    """줄 목록 반환. args 예: ['500만'] · ['3억', '2000만'] · ['1.5억', '150']."""
+    import re
+    from kis_api import withdraw_calc as wc
+    toks = [a for a in args if a.strip()]
+    keep = wc.KEEP_RATIO_DEFAULT
+    # 마지막 토큰이 '150%' 또는 단위 없는 100~500 숫자면 목표 담보비율('1억 2' 같은 금액 끝자리를 비율로 오인하지 않게 100 이상만)
+    if len(toks) >= 2 and re.fullmatch(r"\d+(\.\d+)?%?", toks[-1]) \
+            and (toks[-1].endswith("%") or 100 <= float(toks[-1]) <= 500):
+        keep = wc.parse_ratio(toks[-1])
+        toks = toks[:-1]
+        if keep is None or keep < wc.BROKER_MIN_RATIO - 1e-9:
+            return [f"❓ 목표 담보비율은 {wc.BROKER_MIN_RATIO * 100:.0f}% 이상으로 넣어 주세요. 예) /출금계산 500만 150"]
+    N = None
+    if toks:
+        if sum(1 for x in toks if re.fullmatch(r"[\d,.]+원?", x)) > 1:   # '500 600' 처럼 단위 없는 수가 둘 이상 → 이어붙이면 오독
+            return ["❓ 금액이 모호합니다. 단위를 붙여 주세요. 예) /출금계산 500만 · /출금계산 1억 5000만 · /출금계산 500만 150"]
+        N = wc.parse_amount("".join(toks))
+        if N is None:
+            return ["❓ 금액을 읽지 못했습니다. 예) /출금계산 500만 · /출금계산 1.5억 · /출금계산 5000000 · /출금계산 500만 150"]
+    snap, err = wc.fetch_snapshot()
+    if snap is None:
+        return [f"❌ {err} — 잠시 후 다시 시도해 주세요. (주문 안 냄)"]
+    return wc.report(snap, N, keep)
+
+
+# ── (2026-11-27) 신용매수 한계 담보비율: /담보비율 150 · /담보비율 끄기 · /담보비율(현황) ──
+def _ratio_status_lines(lim):
+    """현재 담보비율·한도까지 신용으로 더 살 수 있는 금액(execution_monitor 와 같은 식)."""
+    dep = kiwoom_trading._post("kt00001", "/api/dostk/acnt", {"qry_tp": "3"})
+    time.sleep(0.35)
+    top = kiwoom_trading._post("kt00018", "/api/dostk/acnt", {"qry_tp": "2", "dmst_stex_tp": "KRX"})
+    if not dep or dep.get("return_code") != 0 or not top or top.get("return_code") != 0:
+        return ["  · 담보비율 조회 실패"]
+    P = kiwoom_trading._pint
+    entr, d2, L = P(dep.get("entr")), P(dep.get("d2_entra")), P(top.get("tot_crd_loan_amt"))
+    try:
+        rb = float(str(dep.get("crd_grnt_rt") or "0").strip() or 0) / 100.0
+    except ValueError:
+        rb = 0.0
+    c_cur = entr + P(top.get("tot_evlt_amt"))
+    C = (min(rb * L, c_cur) if (L > 0 and rb > 0) else c_cur) - max(0, entr - d2)
+    out = [f"  · 지금 담보비율(키움) {rb * 100:.2f}% · 보수적 추정 {C / L * 100:.2f}% · 신용융자 {L:,}원" if L > 0
+           else "  · 신용융자 없음"]
+    if lim:
+        r = lim / 100.0
+        cap = max(0, int((C - r * L) / (r - 1.0)))
+        out.append(f"  · 한도 {lim:.0f}%까지 신용으로 더 살 수 있는 금액 약 {cap:,}원"
+                   + (" — 지금은 신용매수 안 함(현금 매수는 담보비율에 영향 없음)" if cap < 10_000 else ""))
+    return out
+
+
+def _ratio_command(args, chat_id):
+    usage = ("사용법: /담보비율 150 (신용매수 후 담보비율이 150% 아래로 내려가지 않게) · /담보비율 끄기\n"
+             "        (영문 /ratio 150 · /ratio off)")
+    cur = trade_switches.get_num("credit_ratio_min")
+    if not args:
+        lines = ["🛡️ 신용매수 한계 담보비율: " + (f"{cur:.0f}%" if cur else "꺼짐")]
+        lines += _ratio_status_lines(cur)
+        return "\n".join(lines + ["", usage])
+    w = args[0].strip().replace("%", "")
+    if trade_switches.parse_onoff(w) is False or w in ("해제",):
+        k, prev, new = trade_switches.set_num("credit_ratio_min", None, by=f"telegram:{chat_id}")
+        print(f"   🛡️ [{chat_id}] 담보비율 한도 {prev} → 꺼짐", flush=True)
+        return "🛡️ 신용매수 한계 담보비율 꺼짐 — 신용주문가능금액까지 종전대로 신용매수"
+    try:
+        v = float(w)
+    except ValueError:
+        return "❓ 숫자를 넣어 주세요.\n" + usage
+    if not (100 < v <= 500):
+        return "❓ 100 초과 ~ 500 이하로 넣어 주세요.\n" + usage
+    k, prev, new = trade_switches.set_num("credit_ratio_min", v, by=f"telegram:{chat_id}")
+    print(f"   🛡️ [{chat_id}] 담보비율 한도 {prev} → {new}", flush=True)
+    lines = [f"🛡️ 신용매수 한계 담보비율: {('꺼짐' if not prev else f'{prev:.0f}%')} → {v:.0f}%",
+             "  · 신용으로 사면 담보비율이 이 값 아래로 내려가는 만큼은 신용으로 사지 않음(다음 틱부터, 재시작 불필요)",
+             "  · 한도에 걸리면 신용 소진과 같이 처리(신용가능 종목도 현금으로 2배 목표까지) — 현금 매수는 담보비율 영향 없음",
+             "  · 담보비율은 키움 값과 현재가 기준 중 낮은 값, 미결제 현금매수 대금 차감(보수적)"]
+    if v < 140:
+        lines.append("  ⚠️ 140% 미만 — 키움 담보유지비율(140% 가정) 아래라 추가담보·반대매매 위험")
+    lines += _ratio_status_lines(v)
+    return "\n".join(lines)
+
+
+# ── (2026-11-23) 신용 물량 일괄매도: /신용매도(미리보기) → /신용매도 확인(집행은 execution_monitor) ──
+CS_CONFIRM_SEC = 180
+CS_MSG_MAX_AGE = 60        # 이보다 오래된 텔레그램 메시지의 미리보기·확인은 무시
+_cs_preview = {"ts": 0.0}
+
+
+def _cs_paths():
+    today = datetime.now().strftime("%Y%m%d")
+    d = os.path.join(PROJECT_DIR, "logs")
+    return today, os.path.join(d, f"{today}_credit_sell_cmd.json"), os.path.join(d, f"{today}_credit_sell_exec.json")
+
+
+def _cs_read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else None
+    except Exception:
+        return None
+
+
+def _cs_write(path, obj):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _credit_sell_active():
+    """오늘 신용매도가 정규장에서 진행 중인가(취소·완료 전)."""
+    if not kiwoom_trading.is_market_open():
+        return False
+    _, cp, ep = _cs_paths()
+    cmd = _cs_read(cp)
+    if not cmd or cmd.get("cancel"):
+        return False
+    st = _cs_read(ep) or {}
+    return not (st.get("id") == cmd.get("id") and st.get("done"))
+
+
+def _cs_positions():
+    """신용융자 트랜치 종목별 집계 [{code,name,qty,sellable,cur,avg}]. 잔고 조회 실패 시 None."""
+    tm = None
+    for i in range(3):
+        tm = kiwoom_trading.fetch_holdings_tranche_map()
+        if tm is not None:
+            break
+        time.sleep(1.5)
+    if tm is None:
+        return None
+    # 종목명: 주식 마스터 우선, 없으면 같은 잔고 응답의 종목명(추가 잔고 조회는 429 로 실패해 이름이 비던 문제 — 11-23)
+    names = {}
+    try:
+        with open(os.path.join(PROJECT_DIR, "logs", "stock_master.json"), encoding="utf-8") as f:
+            names = {c: str((v or {}).get("name") or "") for c, v in (json.load(f).get("stocks") or {}).items()}
+    except Exception:
+        pass
+    out = []
+    for code, ps in tm.items():
+        cr = [p for p in ps if str(p.get("crd_type") or "").strip() in ("01", "03")]
+        qty = sum(int(p["qty"]) for p in cr)
+        if qty < 1:
+            continue
+        cur = max(int(p.get("cur_price", 0) or 0) for p in ps)
+        avg = sum(int(p["qty"]) * float(p["avg_buy_price"]) for p in cr) / qty
+        out.append({"code": code, "name": names.get(code) or next((p["name"] for p in ps if p.get("name")), ""), "qty": qty,
+                    "sellable": sum(int(p.get("sell_possible_qty", 0) or 0) for p in cr), "cur": cur, "avg": avg})
+    return sorted(out, key=lambda x: -x["qty"] * x["cur"])
+
+
+def _credit_sell_command(args, chat_id, msg_ts=None):
+    word = (args[0].lower() if args else "")
+    today, cp, ep = _cs_paths()
+    # 봇 재시작 등으로 밀려 온 옛 메시지가 미리보기·확인을 재생해 매도가 나가지 않게(메시지 발송 시각 기준)
+    stale = msg_ts is not None and time.time() - float(msg_ts) > CS_MSG_MAX_AGE
+    if stale and word not in ("취소", "중지", "cancel", "stop"):
+        return "⌛ 오래전에 보낸 신용매도 명령이라 무시했습니다(주문 안 냄). 필요하면 다시 보내 주세요."
+    if word in ("취소", "중지", "cancel", "stop"):
+        if not _credit_sell_active():
+            return "ℹ️ 진행 중인 신용매도가 없습니다."
+        _cs_write(cp, {"date": today, "id": f"c{int(time.time() * 1000)}", "cancel": True})
+        print(f"   💳 [{chat_id}] 신용매도 취소", flush=True)
+        return "🛑 신용매도 취소 요청 — 다음 틱(4초)에 남은 주문을 취소합니다. 자동매수는 정지 상태로 유지됩니다(/매수재개)."
+    pos = _cs_positions()
+    if pos is None:
+        return "❌ 잔고 조회 실패 — 잠시 후 다시 시도해 주세요. (주문 안 냄)"
+    if not pos:
+        return "ℹ️ 신용으로 보유한 종목이 없습니다."
+    if word in ("확인", "실행", "confirm", "yes"):
+        if time.time() - _cs_preview["ts"] > CS_CONFIRM_SEC:
+            word = ""                    # 미리보기 없음·만료 → 아래에서 다시 보여줌
+        elif not kiwoom_trading.is_market_open():
+            return "⏰ 정규장 시간에만 실행됩니다. (주문 안 냄)"
+        else:
+            _cs_preview["ts"] = 0.0
+            bad = [p for p in pos if p["cur"] <= 0]
+            good = [p for p in pos if p["cur"] > 0]
+            if not good:
+                return "❌ 현재가 조회 실패 — 주문 안 냄"
+            prices = {p["code"]: kiwoom_trading.normalize_krx_price(p["cur"]) for p in good}
+            names = {p["code"]: p["name"] for p in good}
+            # 판 돈·신용여력으로 다시 사지 않도록 자동매수를 먼저 정지
+            trade_switches.set_switch("buy", False, by=f"telegram:{chat_id}:credit_sell")
+            _cs_write(cp, {"date": today, "id": f"s{int(time.time() * 1000)}", "cancel": False,
+                           "at": datetime.now().strftime("%H:%M:%S"), "prices": prices, "names": names})
+            print(f"   💳 [{chat_id}] 신용매도 실행 {len(prices)}종목", flush=True)
+            amt = sum(p["qty"] * prices[p["code"]] for p in good)
+            lines = [f"💳 신용매도 시작 — {len(good)}종목 · 약 {amt:,}원",
+                     "  · 기준가(지금 현재가) 이상 매수호가만 매도, 현금·담보 물량은 안 팝니다",
+                     "  · 자동매수는 정지했습니다(끝난 뒤 /매수재개)",
+                     "  · 가격이 기준가 아래로 내려가면 대기 → /신용매도 다시 보낸 뒤 확인하면 그때 현재가로 재산정",
+                     "  · 중단: /신용매도 취소"]
+            if bad:
+                lines.append("  ⚠️ 현재가 없어 제외: " + ", ".join(p["name"] or p["code"] for p in bad))
+            return "\n".join(lines)
+    _cs_preview["ts"] = time.time()
+    total = sum(p["qty"] * p["cur"] for p in pos)
+    lines = [f"💳 신용매도 미리보기 — {len(pos)}종목 · 약 {total:,}원 (아직 주문 안 냄)"]
+    for p in pos[:30]:
+        r = (p["cur"] / p["avg"] - 1) * 100 if p["avg"] > 0 else 0
+        lock = f" (매도가능 {p['sellable']:,})" if p["sellable"] < p["qty"] else ""
+        lines.append(f"  · {p['name'] or p['code']}({p['code']}) {p['qty']:,}주{lock} × {p['cur']:,}원 · 평단대비 {r:+.1f}%")
+    if _credit_sell_active():
+        lines.append("\n⚠️ 지금 신용매도 진행 중 — 확인하면 남은 물량 기준가를 현재가로 재산정합니다.")
+    lines += ["", f"실행: {CS_CONFIRM_SEC // 60}분 안에 /신용매도 확인",
+              "  · 현재가 이상 매수호가로 매도 · 현금·담보 물량 제외 · 자동매수 정지"]
+    return "\n".join(lines)
+
+
 def _switch_command(cmd, args, chat_id):
     """/스위치 · /신용 [켜기|끄기] · /손절 [켜기|끄기] (영문 /switch · /credit · /stoploss) → 응답 문자열."""
+    if cmd in ("/매수정지", "/매수재개"):          # (2026-11-20) 일시 매수정지·재개 단축 명령
+        args = ["끄기" if cmd == "/매수정지" else "켜기"]
+        cmd = "/매수"
     key = (None if cmd in ("/스위치", "/switch")
+           else "buy" if cmd in ("/매수", "/buy")
            else "credit_buy" if cmd in ("/신용", "/credit")
            else "nxt_buy" if cmd in ("/nxt", "/넥스트") else "stop_loss")
-    usage = ("바꾸기: /신용 켜기|끄기 · /nxt 켜기|끄기 · /손절 켜기|끄기\n"
-             "        (영문 /credit on|off · /nxt on|off · /stoploss on|off)")
+    usage = ("바꾸기: /매수정지 · /매수재개 · /신용 켜기|끄기 · /nxt 켜기|끄기 · /손절 켜기|끄기\n"
+             "        (영문 /buy off|on · /credit on|off · /nxt on|off · /stoploss on|off)\n"
+             "신용 물량 일괄매도: /신용매도(미리보기) → /신용매도 확인 · 중단 /신용매도 취소\n"
+             "        (영문 /creditsell · /creditsell 확인 · /creditsell 취소)")
     stop_p = abs(sell_strategy_b.STOP_PCT) * 100
     keep_p = sell_strategy_b.STOP_SCORE_KEEP * 100
     if key is None or not args:
@@ -196,11 +646,25 @@ def _switch_command(cmd, args, chat_id):
     v = trade_switches.parse_onoff(args[0])
     if v is None:
         return "❓ 켜기/끄기 를 붙여 주세요.\n" + usage
+    if key == "buy" and v and _credit_sell_active():
+        return "⛔ 신용매도 진행 중이라 매수를 재개할 수 없습니다. 끝난 뒤 또는 /신용매도 취소 후 /매수재개"
     k, prev, new = trade_switches.set_switch(key, v, by=f"telegram:{chat_id}")
     print(f"   ⚙️ [{chat_id}] 스위치 {k}: {prev} → {new}", flush=True)
     onoff = lambda b: "켜짐" if b else "꺼짐"
     same = " (이미 같은 상태)" if prev == new else ""
-    if k == "credit_buy":
+    if k == "buy":
+        if new:
+            body = [f"▶️ 자동매수 재개{same}"]
+            if not prev:
+                body += _buy_resume_kick()
+            body.append("  · 매도(점수 청산·손절)는 정지 중에도 계속 동작했습니다")
+        else:
+            body = [f"⏸️ 일시 매수정지{same}",
+                    "  · 다음 틱(4초)부터 미체결 매수주문 취소 · 새 매수 없음(정규장·NXT)",
+                    "  · 순위교체 매도도 멈춤 — 수기 매도·출금 후 /매수재개",
+                    "  · 보유종목 자동매도(점수 청산·손절)는 그대로 동작",
+                    "  · 재개하면 그때 총자산으로 매수한도를 다시 잡고 비중대로 재배분"]
+    elif k == "credit_buy":
         if new:
             body = ["💳 신용매수 우선: " + f"{onoff(prev)} → {onoff(new)}{same}",
                     "  · 신용가능 종목 = 신용매수 · 비중 2배(60점대 10%~90점대 40%, 100점 50%, 40점 보조 10%)",
@@ -260,11 +724,16 @@ def set_bot_commands():
     # 소유자 전용 — 키움 보유종목·방문자(chat_id) 관련 (친구 메뉴에는 표시하지 않음)
     owner_only = [
         {"command": "users",    "description": "👥 방문자 목록"},
+        {"command": "pf",       "description": "📊 보유 현황·점수(V3·평활·AI) (=/현황)"},
+        {"command": "wd",       "description": "🏧 출금 계산: /wd 500만 → 현금·신용 각각 얼마 팔지(주문 없음) (=/출금계산)"},
         {"command": "holdings", "description": "📥 키움 보유종목을 추적목록에 추가 (=/보유종목)"},
         {"command": "cleanup",  "description": "🧹 키움 미보유 종목 정리 (=/종목정리)"},
         {"command": "smooth",   "description": "📉 관심종목 평활점수 (=/평활)"},
         {"command": "switch",   "description": "⚙️ 매매 스위치 현황 (=/스위치)"},
+        {"command": "buy",      "description": "⏸️ 자동매수 일시정지/재개: /buy off|on (=/매수정지 · /매수재개)"},
+        {"command": "creditsell", "description": "💳 신용매도: 신용 물량 일괄매도 미리보기 → /creditsell 확인 · 취소 (=/신용매도)"},
         {"command": "credit",   "description": "💳 신용매수 우선 켜기/끄기: /credit on|off (=/신용 켜기|끄기)"},
+        {"command": "ratio",    "description": "🛡️ 신용매수 한계 담보비율: /ratio 150 · /ratio off (=/담보비율)"},
         {"command": "nxt",      "description": "🌙 NXT 애프터 신용매수(시장평균 −3%p↓) 켜기/끄기: /nxt on|off"},
         {"command": "stoploss", "description": "🛑 가격 손절 켜기/끄기: /stoploss on|off (=/손절 켜기|끄기)"},
     ]
@@ -984,6 +1453,13 @@ def run():
                     # 보유/매매·방문자 관련 명령은 소유자에게만 안내
                     if is_owner:
                         help_text += (
+                            "📊 /현황 (또는 /pf)\n"
+                            "  보유종목 수량·평단·손익·비중 + 점수(V3 현재·평활·AI)·매도경고·매수예정\n"
+                            "\n"
+                            "🏧 /출금계산 500만 (또는 /wd 500만) · /출금계산 500만 150\n"
+                            "  신용 보유 중 N원 출금하려면 현금·신용 물량을 각각 얼마나 팔지 계산(주문 안 냄)\n"
+                            "  목표 담보비율 기본 145%(유지 140%+여유 5%p) · 금액만 빼면 지금 상태만 표시\n"
+                            "\n"
                             "📥 /보유종목 (또는 /holdings)\n"
                             "  키움 계좌 보유종목을 내 추적 목록에 추가 (중복 제외)\n"
                             "\n"
@@ -997,12 +1473,18 @@ def run():
                             "  봇 방문자 목록 조회 (소유자 전용)\n"
                             "\n"
                             "⚙️ /스위치 (또는 /switch) — 매매 스위치 현황\n"
+                            "  ⏸️ /매수정지 · /매수재개 (또는 /buy off|on)\n"
+                            "     장중 출금 등 일시 매수정지(미체결 매수 취소) ↔ 재개(총자산으로 매수한도 재산정·재배분)\n"
+                            "  💳 /신용매도 → /신용매도 확인 · /신용매도 취소\n"
+                            "     신용 물량만 현재가 이상 매수호가로 일괄매도(자동매수 정지)\n"
                             "  💳 /신용 켜기|끄기 (또는 /credit on|off)\n"
                             "     신용가능 종목 신용매수·비중 2배 ↔ 전 종목 현금·당초 비중\n"
+                            "  🛡️ /담보비율 150 · /담보비율 끄기 (또는 /ratio 150|off)\n"
+                            "     신용매수 후 담보비율이 이 값 아래로 내려가지 않게 신용매수 한도 제한\n"
                             "  🌙 /nxt 켜기|끄기 (또는 /nxt on|off)\n"
                             "     장후 15:35~19:55 NXT 시장 평균이 마이너스일 때 그보다 3%p 이상 빠진 종목 신용 2배까지 매수\n"
                             "  🛑 /손절 켜기|끄기 (또는 /stoploss on|off)\n"
-                            "     평단 -14% 가격 손절 켜기 ↔ 일시 중지(점수 청산은 항상 유지)\n"
+                            "     평단 -19% 가격 손절 켜기 ↔ 일시 중지(점수 청산은 항상 유지)\n"
                             "  ※ 재시작 없이 바로 반영\n"
                             "\n"
                         )
@@ -1054,6 +1536,35 @@ def run():
                         lines += [f"• {n} ({c})" for c, n in added]
                     send_message(chat_id, "\n".join(lines))
                     print(f"   📥 [{chat_id}] 보유종목 추가 {len(added)}개 / 스킵 {len(skipped)}개", flush=True)
+                    continue
+
+                # /현황 (=/pf /portfolio) — 소유자 전용: 보유종목 현황 + 점수(V3·평활·AI) (2026-11-24)
+                if text.strip().lower() in ("/현황", "/pf", "/portfolio"):
+                    if str(chat_id) != secrets.TELEGRAM_CHAT_ID:
+                        send_message(chat_id, "🔒 이 명령은 봇 소유자만 사용할 수 있습니다.")
+                        continue
+                    try:
+                        rep = _portfolio_report()
+                        if rep is None:
+                            send_message(chat_id, "❌ 키움 잔고 조회에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+                        else:
+                            send_long(chat_id, rep)
+                    except Exception as e:
+                        send_message(chat_id, f"❌ 현황 조회 오류: {e}")
+                    print(f"   📊 [{chat_id}] 보유 현황 조회", flush=True)
+                    continue
+
+                # /출금계산 (=/출금 /wd) — 소유자 전용: N원 출금하려면 현금·신용 물량을 각각 얼마나 팔지 계산만(주문 없음, 2026-11-27)
+                _wd_parts = text.split()
+                if _wd_parts and _wd_parts[0].lower() in ("/출금계산", "/출금", "/wd", "/withdraw"):
+                    if str(chat_id) != secrets.TELEGRAM_CHAT_ID:
+                        send_message(chat_id, "🔒 이 명령은 봇 소유자만 사용할 수 있습니다.")
+                        continue
+                    try:
+                        send_long(chat_id, _withdraw_command(_wd_parts[1:]))
+                    except Exception as e:
+                        send_message(chat_id, f"❌ 출금 계산 오류: {e}")
+                    print(f"   🏧 [{chat_id}] 출금 계산 {' '.join(_wd_parts[1:])}", flush=True)
                     continue
 
                 # /종목정리 (=/cleanup) — 내 추적목록 중 키움 미보유 종목 삭제
@@ -1122,8 +1633,28 @@ def run():
 
                 # /스위치 (=/switch) · /신용 (=/credit) · /손절 (=/stoploss) — 소유자 전용 매매 운영 스위치(2026-11-09)
                 _sw_parts = text.split()
+                # (2026-11-23) 신용매도 — 소유자 전용(슬래시 없이 '신용매도'도 허용)
+                if _sw_parts and (_sw_parts[0].lower() in ("/신용매도", "/creditsell")
+                                  or (_sw_parts[0] == "신용매도" and str(chat_id) == secrets.TELEGRAM_CHAT_ID)):
+                    if str(chat_id) != secrets.TELEGRAM_CHAT_ID:
+                        send_message(chat_id, "🔒 이 명령은 봇 소유자만 사용할 수 있습니다.")
+                        continue
+                    try:
+                        send_message(chat_id, _credit_sell_command(_sw_parts[1:], chat_id, msg.get("date")))
+                    except Exception as e:
+                        send_message(chat_id, f"❌ 신용매도 처리 오류: {e}")
+                    continue
+                if _sw_parts and _sw_parts[0].lower() in ("/담보비율", "/ratio"):     # (2026-11-27) 신용매수 한계 담보비율
+                    if str(chat_id) != secrets.TELEGRAM_CHAT_ID:
+                        send_message(chat_id, "🔒 이 명령은 봇 소유자만 사용할 수 있습니다.")
+                        continue
+                    try:
+                        send_message(chat_id, _ratio_command(_sw_parts[1:], chat_id))
+                    except Exception as e:
+                        send_message(chat_id, f"❌ 담보비율 설정 오류: {e}")
+                    continue
                 if _sw_parts and _sw_parts[0].lower() in ("/스위치", "/switch", "/신용", "/credit", "/nxt", "/넥스트",
-                                                          "/손절", "/stoploss"):
+                                                          "/손절", "/stoploss", "/매수", "/buy", "/매수정지", "/매수재개"):
                     if str(chat_id) != secrets.TELEGRAM_CHAT_ID:
                         send_message(chat_id, "🔒 이 명령은 봇 소유자만 사용할 수 있습니다.")
                         continue

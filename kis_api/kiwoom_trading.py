@@ -209,19 +209,109 @@ def _headers(api_id):
     }
 
 
+# ====================================================
+# 🚦 kt00018(계좌평가잔고) 유량 보호 (2026-11-27)
+#    키움 kt00018 은 API ID 단위 '초당 1건'(429 응답 "유량=1") — 일반 5req/s 가 아님.
+#    execution_monitor 한 루프의 매수·순위교체·매도 틱 + 연속조회 페이지(기존 0.25초 간격)가
+#    연달아 불러 429 → 잔고 None → 그 틱 매수/매도 건너뜀이 잦았다.
+#    ① 프로세스 내 kt00018 호출 간 최소 간격 KT00018_MIN_GAP 강제(페이지 포함)
+#    ② 429 는 간격 대기 후 재시도(다른 데몬과 겹친 경우 흡수)
+#    ③ KT00018_CACHE_SEC > 0 이면 qry_tp=2 잔고 원본을 그 시간 동안 재사용(기본 0=미사용,
+#       execution_monitor 가 루프 내 재사용용으로 설정)
+# ====================================================
+import threading as _threading
+
+KT00018_MIN_GAP   = 1.05   # 초 — kt00018 호출 간 최소 간격(유량 1req/s + 여유)
+KT00018_RETRY_429 = 3      # 429 재시도 횟수(페이지마다)
+KT00018_CACHE_SEC = 0.0    # qry_tp=2 잔고 원본 재사용 시간(초). 0 = 매번 새로 조회
+_kt18_lock  = _threading.RLock()
+_kt18_last  = [0.0]
+_kt18_cache = {"ts": 0.0, "items": None}
+
+
+def _kt18_wait():
+    """직전 kt00018 호출 후 KT00018_MIN_GAP 이 지나도록 대기(프로세스 내)."""
+    with _kt18_lock:
+        gap = time.time() - _kt18_last[0]
+        if gap < KT00018_MIN_GAP:
+            time.sleep(KT00018_MIN_GAP - gap)
+        _kt18_last[0] = time.time()
+
+
+def invalidate_holdings_cache():
+    """kt00018 잔고 캐시 무효화 — 다음 조회는 반드시 새로 받는다."""
+    with _kt18_lock:
+        _kt18_cache["ts"], _kt18_cache["items"] = 0.0, None
+
+
+def _kt18_items(tag):
+    """kt00018 qry_tp=2(개별) 전 페이지 원본 행 목록. 실패(한 페이지라도) 시 None.
+       간격 제한·429 재시도·8005 토큰 복구 1회. KT00018_CACHE_SEC 내면 캐시 반환.
+       tag: 로그 표기용 ("kt00018" / "kt00018/개별" / "kt00018/맵")."""
+    with _kt18_lock:
+        if (KT00018_CACHE_SEC > 0 and _kt18_cache["items"] is not None
+                and time.time() - _kt18_cache["ts"] < KT00018_CACHE_SEC):
+            return list(_kt18_cache["items"])
+        items = []
+        cont_yn, next_key = "N", ""
+        auth_retried, rl_left = False, KT00018_RETRY_429
+        t0 = None
+        while True:
+            _kt18_wait()
+            if t0 is None:
+                t0 = time.time()
+            headers = _headers("kt00018")
+            headers["cont-yn"]  = cont_yn
+            headers["next-key"] = next_key
+            try:
+                res = requests.post(KIWOOM_URL_BASE + "/api/dostk/acnt", headers=headers,
+                                    json={"qry_tp": "2", "dmst_stex_tp": "KRX"}, timeout=5)
+            except Exception as e:
+                print(f"   ❌ API 오류 [{tag}]: {e}")
+                return None
+            if res.status_code == 429 and rl_left > 0:
+                rl_left -= 1               # 같은 페이지 재요청(다음 _kt18_wait 가 간격 보장)
+                continue
+            if res.status_code != 200:
+                print(f"   ❌ API HTTP 실패 [{tag}]: {res.status_code} → {res.text[:200]}")
+                return None
+            data = res.json()
+            if data.get("return_code", 0) != 0:
+                if data.get("return_code") == 3 and not auth_retried:
+                    auth_retried = True
+                    print(f"   🔄 [{tag}] 인증실패(8005) → 토큰 복구 후 재시도")
+                    kiwoom_auth.refresh_after_auth_fail()
+                    continue
+                print(f"   ❌ [{tag}] return_code={data.get('return_code')} msg={data.get('return_msg','')}")
+                return None
+            items.extend(data.get("acnt_evlt_remn_indv_tot", []) or [])
+            if res.headers.get("cont-yn") == "Y" and res.headers.get("next-key"):
+                cont_yn, next_key = "Y", res.headers.get("next-key")
+                rl_left = KT00018_RETRY_429
+                continue
+            break
+        _kt18_cache["ts"], _kt18_cache["items"] = t0, list(items)   # 첫 페이지 요청 시각 기준
+        return items
+
+
 def _post(api_id, url_path, body):
     """POST 공통. HTTP 429(유량 초과)는 게이트웨이에서 거부된 것(미처리)이므로
     짧게 대기 후 최대 2회 재시도한다 — execution_monitor 매수 틱이 종목별
     ka10004 를 연사할 때 유량(5req/s)에 걸려 후순위 종목이 '호가 없음(0,0)'으로
-    오판돼 sweep 매수가 누락되던 문제 방지(2026-08-25)."""
+    오판돼 sweep 매수가 누락되던 문제 방지(2026-08-25).
+    kt00018(초당 1건)은 _kt18_wait 로 호출 간격을 강제한다(2026-11-27)."""
     url = KIWOOM_URL_BASE + url_path
-    for attempt in range(3):
+    is_kt18 = (api_id == "kt00018")
+    for attempt in range(3 + (1 if is_kt18 else 0)):
+        last = attempt >= (3 if is_kt18 else 2)
+        if is_kt18:
+            _kt18_wait()
         try:
             res = requests.post(url, headers=_headers(api_id), json=body, timeout=5)
             if res.status_code == 200:
                 data = res.json()
                 rc = data.get("return_code", 0)
-                if rc == 3 and attempt < 2:
+                if rc == 3 and not last:
                     # 8005(Token 무효) — 동시 재발급 경합으로 폐기된 토큰이 파일에
                     # 남은 경우(2026-08-31). 토큰 복구 후 재시도.
                     print(f"   🔄 [{api_id}] 인증실패(8005) → 토큰 복구 후 재시도")
@@ -230,8 +320,9 @@ def _post(api_id, url_path, body):
                 if rc != 0:
                     print(f"   ❌ [{api_id}] return_code={rc} msg={data.get('return_msg', '')}")
                 return data
-            if res.status_code == 429 and attempt < 2:
-                time.sleep(0.35)         # 유량 윈도(1초) 회복 대기 후 재시도
+            if res.status_code == 429 and not last:
+                if not is_kt18:              # kt00018 은 다음 _kt18_wait 가 1초 간격 보장
+                    time.sleep(0.35)         # 유량 윈도(1초) 회복 대기 후 재시도
                 continue
             print(f"   ❌ API HTTP 실패 [{api_id}]: {res.status_code} → {res.text[:200]}")
         except Exception as e:
@@ -266,59 +357,31 @@ def fetch_stock_holdings(code):
       한 페이지라도 실패하면 부분목록 오판 방지 위해 None.
     """
     # qry_tp=2(개별): 담보(crd_tp=08)·신용(crd_tp=01) 구분 및 대출일자 정확히 반환
+    items = _kt18_items("kt00018/개별")   # 간격 제한·429 재시도·전 페이지(2026-11-27)
+    if items is None:
+        return None
     holdings = []
-    cont_yn, next_key = "N", ""
-    auth_retried = False
-    while True:
-        headers = _headers("kt00018")
-        headers["cont-yn"]  = cont_yn
-        headers["next-key"] = next_key
-        try:
-            res = requests.post(KIWOOM_URL_BASE + "/api/dostk/acnt", headers=headers,
-                                json={"qry_tp": "2", "dmst_stex_tp": "KRX"}, timeout=5)
-        except Exception as e:
-            print(f"   ❌ API 오류 [kt00018/개별]: {e}")
-            return None
-        if res.status_code != 200:
-            print(f"   ❌ API HTTP 실패 [kt00018/개별]: {res.status_code} → {res.text[:200]}")
-            return None
-        data = res.json()
-        if data.get("return_code", 0) != 0:
-            if data.get("return_code") == 3 and not auth_retried:
-                auth_retried = True
-                print("   🔄 [kt00018/개별] 인증실패(8005) → 토큰 복구 후 재시도")
-                kiwoom_auth.refresh_after_auth_fail()
-                continue
-            print(f"   ❌ [kt00018/개별] return_code={data.get('return_code')} msg={data.get('return_msg','')}")
-            return None
-
-        for item in data.get("acnt_evlt_remn_indv_tot", []):
-            raw_cd = item.get("stk_cd", "")
-            # stk_cd: "A005930" (접두어 1자리 + 6자리)
-            item_code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
-            if item_code != code:
-                continue
-            qty = _pint(item.get("rmnd_qty"))
-            if qty <= 0:
-                continue
-            loan_dt  = item.get("crd_loan_dt", "").strip()
-            crd_type = item.get("crd_tp", "00").strip()
-            holdings.append({
-                "qty":               qty,
-                "sell_possible_qty": _pint(item.get("trde_able_qty")),
-                "avg_buy_price":     float(_pint(item.get("pur_pric"))),
-                "purchase_amount":   _pint(item.get("pur_amt")),
-                "loan_dt":           loan_dt,
-                "crd_type":          crd_type,
-                "loan_amt":          0,
-                "order_type":        _CRD_TYPE_NAME.get(crd_type, "현금"),
-            })
-
-        if res.headers.get("cont-yn") == "Y" and res.headers.get("next-key"):
-            cont_yn, next_key = "Y", res.headers.get("next-key")
-            time.sleep(0.25)   # 페이지 간 간격 — 유량(5req/s) 보호
+    for item in items:
+        raw_cd = item.get("stk_cd", "")
+        # stk_cd: "A005930" (접두어 1자리 + 6자리)
+        item_code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
+        if item_code != code:
             continue
-        break
+        qty = _pint(item.get("rmnd_qty"))
+        if qty <= 0:
+            continue
+        loan_dt  = item.get("crd_loan_dt", "").strip()
+        crd_type = item.get("crd_tp", "00").strip()
+        holdings.append({
+            "qty":               qty,
+            "sell_possible_qty": _pint(item.get("trde_able_qty")),
+            "avg_buy_price":     float(_pint(item.get("pur_pric"))),
+            "purchase_amount":   _pint(item.get("pur_amt")),
+            "loan_dt":           loan_dt,
+            "crd_type":          crd_type,
+            "loan_amt":          0,
+            "order_type":        _CRD_TYPE_NAME.get(crd_type, "현금"),
+        })
     return holdings
 
 
@@ -327,56 +390,29 @@ def fetch_holdings_tranche_map():
        동일 스키마 dict, ...]}. 조회 실패 시 None.
        매도 틱처럼 여러 종목 잔고가 동시에 필요할 때 종목당 개별조회(kt00018 × 종목수
        × 페이지수) 대신 전 페이지 1세트로 끝내 유량(5req/s) 429 를 피한다."""
+    items = _kt18_items("kt00018/맵")   # 간격 제한·429 재시도·전 페이지(2026-11-27)
+    if items is None:
+        return None
     tranche_map = {}
-    cont_yn, next_key = "N", ""
-    auth_retried = False
-    while True:
-        headers = _headers("kt00018")
-        headers["cont-yn"]  = cont_yn
-        headers["next-key"] = next_key
-        try:
-            res = requests.post(KIWOOM_URL_BASE + "/api/dostk/acnt", headers=headers,
-                                json={"qry_tp": "2", "dmst_stex_tp": "KRX"}, timeout=5)
-        except Exception as e:
-            print(f"   ❌ API 오류 [kt00018/맵]: {e}")
-            return None
-        if res.status_code != 200:
-            print(f"   ❌ API HTTP 실패 [kt00018/맵]: {res.status_code} → {res.text[:200]}")
-            return None
-        data = res.json()
-        if data.get("return_code", 0) != 0:
-            if data.get("return_code") == 3 and not auth_retried:
-                auth_retried = True
-                print("   🔄 [kt00018/맵] 인증실패(8005) → 토큰 복구 후 재시도")
-                kiwoom_auth.refresh_after_auth_fail()
-                continue
-            print(f"   ❌ [kt00018/맵] return_code={data.get('return_code')} msg={data.get('return_msg','')}")
-            return None
-
-        for item in data.get("acnt_evlt_remn_indv_tot", []):
-            raw_cd = item.get("stk_cd", "")
-            item_code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
-            qty = _pint(item.get("rmnd_qty"))
-            if not item_code or qty <= 0:
-                continue
-            crd_type = item.get("crd_tp", "00").strip()
-            tranche_map.setdefault(item_code, []).append({
-                "qty":               qty,
-                "sell_possible_qty": _pint(item.get("trde_able_qty")),
-                "avg_buy_price":     float(_pint(item.get("pur_pric"))),
-                "purchase_amount":   _pint(item.get("pur_amt")),
-                "cur_price":         float(_pabs(item.get("cur_prc"))),   # 현재가(없으면 0 → 호출부 폴백)
-                "loan_dt":           item.get("crd_loan_dt", "").strip(),
-                "crd_type":          crd_type,
-                "loan_amt":          0,
-                "order_type":        _CRD_TYPE_NAME.get(crd_type, "현금"),
-            })
-
-        if res.headers.get("cont-yn") == "Y" and res.headers.get("next-key"):
-            cont_yn, next_key = "Y", res.headers.get("next-key")
-            time.sleep(0.25)   # 페이지 간 간격 — 유량(5req/s) 보호
+    for item in items:
+        raw_cd = item.get("stk_cd", "")
+        item_code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
+        qty = _pint(item.get("rmnd_qty"))
+        if not item_code or qty <= 0:
             continue
-        break
+        crd_type = item.get("crd_tp", "00").strip()
+        tranche_map.setdefault(item_code, []).append({
+            "name":              str(item.get("stk_nm", "")).strip().lstrip("#*").strip(),   # (2026-11-23) 잔고 응답의 종목명
+            "qty":               qty,
+            "sell_possible_qty": _pint(item.get("trde_able_qty")),
+            "avg_buy_price":     float(_pint(item.get("pur_pric"))),
+            "purchase_amount":   _pint(item.get("pur_amt")),
+            "cur_price":         float(_pabs(item.get("cur_prc"))),   # 현재가(없으면 0 → 호출부 폴백)
+            "loan_dt":           item.get("crd_loan_dt", "").strip(),
+            "crd_type":          crd_type,
+            "loan_amt":          0,
+            "order_type":        _CRD_TYPE_NAME.get(crd_type, "현금"),
+        })
     return tranche_map
 
 
@@ -391,46 +427,19 @@ def fetch_all_holdings():
     연속조회(cont-yn/next-key)로 전 페이지를 모두 수집한다. 한 페이지라도 실패하면
     부분목록으로 인한 오삭제를 막기 위해 None 을 반환한다.
     """
+    items = _kt18_items("kt00018")   # 간격 제한·429 재시도·전 페이지(2026-11-27)
+    if items is None:
+        return None
     agg = {}  # code -> {"code", "name", "qty"}
-    cont_yn, next_key = "N", ""
-    auth_retried = False
-    while True:
-        headers = _headers("kt00018")
-        headers["cont-yn"]  = cont_yn
-        headers["next-key"] = next_key
-        try:
-            res = requests.post(KIWOOM_URL_BASE + "/api/dostk/acnt", headers=headers,
-                                json={"qry_tp": "2", "dmst_stex_tp": "KRX"}, timeout=5)
-        except Exception as e:
-            print(f"   ❌ API 오류 [kt00018]: {e}")
-            return None
-        if res.status_code != 200:
-            print(f"   ❌ API HTTP 실패 [kt00018]: {res.status_code} → {res.text[:200]}")
-            return None
-        data = res.json()
-        if data.get("return_code", 0) != 0:
-            if data.get("return_code") == 3 and not auth_retried:
-                auth_retried = True
-                print("   🔄 [kt00018] 인증실패(8005) → 토큰 복구 후 재시도")
-                kiwoom_auth.refresh_after_auth_fail()
-                continue
-            print(f"   ❌ [kt00018] return_code={data.get('return_code')} msg={data.get('return_msg','')}")
-            return None
-
-        for item in data.get("acnt_evlt_remn_indv_tot", []):
-            raw_cd = item.get("stk_cd", "")
-            code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
-            qty = _pint(item.get("rmnd_qty"))
-            if not code or qty <= 0:
-                continue
-            if code not in agg:
-                agg[code] = {"code": code, "name": item.get("stk_nm", "").strip(), "qty": 0}
-            agg[code]["qty"] += qty
-
-        if res.headers.get("cont-yn") == "Y" and res.headers.get("next-key"):
-            cont_yn, next_key = "Y", res.headers.get("next-key")
+    for item in items:
+        raw_cd = item.get("stk_cd", "")
+        code = raw_cd[1:] if (len(raw_cd) == 7 and raw_cd[0].isalpha()) else raw_cd
+        qty = _pint(item.get("rmnd_qty"))
+        if not code or qty <= 0:
             continue
-        break
+        if code not in agg:
+            agg[code] = {"code": code, "name": item.get("stk_nm", "").strip(), "qty": 0}
+        agg[code]["qty"] += qty
     return list(agg.values())
 
 
@@ -842,8 +851,9 @@ def fetch_upper_limit(code):
 # ====================================================
 # 📋 미체결 매수 주문 조회 (ka10075, trde_tp=2 매수)
 # ====================================================
-def fetch_open_buy_orders(code):
-    """반환: list of {order_no, qty, remaining_qty, price}"""
+def fetch_open_buy_orders(code, strict=False):
+    """반환: list of {order_no, qty, remaining_qty, price}. 조회 실패 시 [] — strict=True 면 None(2026-11-20:
+       일시 매수정지 취소가 '조회 실패'를 '미체결 없음'으로 오판해 주문 추적을 지우지 않도록)."""
     body = {
         "all_stk_tp": "1",   # 종목 지정
         "trde_tp":    "2",   # 매수
@@ -852,7 +862,7 @@ def fetch_open_buy_orders(code):
     }
     data = _post("ka10075", "/api/dostk/acnt", body)
     if not data or data.get("return_code") != 0:
-        return []
+        return None if strict else []
     orders = []
     for item in data.get("oso", []):
         remaining = _pint(item.get("oso_qty"))
@@ -923,7 +933,7 @@ def amend_sell_order(order_no, code, new_price, loan_dt=""):
 # ====================================================
 # 📋 미체결 매도 주문 조회 (ka10075)
 # ====================================================
-def fetch_open_sell_orders(code):
+def fetch_open_sell_orders(code, strict=False):
     """
     반환: list of {
         "order_no", "qty", "remaining_qty", "price", "loan_dt"
@@ -937,7 +947,7 @@ def fetch_open_sell_orders(code):
     }
     data = _post("ka10075", "/api/dostk/acnt", body)
     if not data or data.get("return_code") != 0:
-        return []
+        return None if strict else []        # (2026-11-23) strict: 조회 실패를 '미체결 없음'으로 오판하지 않게
 
     orders = []
     for item in data.get("oso", []):

@@ -20,7 +20,7 @@ paper_trader.py — 'prod 무후보 시 BULL 대체' 전략 실시간 가상매�
 매매규칙 (라이브와 동일: auto_buy.py / kis_api/sell_strategy_b.py 상수 사용)
   매수: 점수 ≥ 0.60, 구간 비중 60점대 5% … 100점 25% (전일 평가자산 기준 목표수량, 증액만),
         점수 높은 순, 현금 한도 내. 당일 매도 종목 재매수 안 함
-  매도: ① 평단 −14% 손절(raw ≥ 0.60 면제) ② raw < 0 30분 연속(15:00 이후 즉시)
+  매도: ① 평단 −19% 손절(raw ≥ 0.60 면제, sell_strategy_b.STOP_PCT 연동 — 2026-11-20 −14→−19) ② raw < 0 30분 연속(15:00 이후 즉시)
         ③ raw < 0.10 & 3일 평활 < 0.10 & 2일 연속
   체결: 판정 시점 현재가, 수수료 매수 0.015% / 매도 0.195% (백테스트와 동일)
   main_stock 의 정규장 첫 전종목 스캔(유니버스 CSV 80% 이상 갱신) 완료 후부터 체결
@@ -90,7 +90,7 @@ V3_FEATURES = ["change_pct", "volume_ratio", "vol_power", "prog_net_ratio", "pro
                "disparity_5", "disparity_20", "rsi", "bb_p", "bb_w", "adx",
                "kospi_change", "kosdaq_change"]
 NAMES = ["target1", "target5", "target20", "drop1", "drop5", "drop20"]
-REASON_TXT = {"stop": "−14% 손절", "raw_neg": "raw<0 30분", "raw_neg_late": "raw<0(15시 이후)",
+REASON_TXT = {"stop": f"{sb.STOP_PCT * 100:.0f}% 손절", "raw_neg": "raw<0 30분", "raw_neg_late": "raw<0(15시 이후)",
               "score": "평활<10 2일"}
 
 OUT_DIR = os.path.join(LOG_DIR, "paper_trader")

@@ -7,7 +7,7 @@ sell_strategy_b.py — B 매도전략 (전량청산 결정 엔진)  [평활 방�
     CONFIRM_DAYS 일 연속이면 → 전량청산 (단, 오늘 raw ≥ SELL_THRESH 회복 시 보류[A])
   · raw(total_score) < RAW_SELL_THRESH 가 RAW_NEG_HOLD_SEC(30분) '연속' 지속되면 → 전량청산
     (0 밑으로 잠깐 찍고 회복하는 휩쏘 방지 — raw 가 한 번이라도 0 이상 회복하면 타이머 리셋)
-  · 현재가가 평단(API 잔고 평균매입단가) 대비 STOP_PCT 이하(예: -14%)면 → 즉시 전량청산
+  · 현재가가 평단(API 잔고 평균매입단가) 대비 STOP_PCT 이하(예: -19%)면 → 즉시 전량청산
     단, total_score(raw) 가 STOP_SCORE_KEEP(0.60) 이상이면 손절 면제(강한 종목은 홀드)
 교차일(cross-day) 상태를 logs/sell_state_b.json 에 영속 (재시작/재부팅 생존).
 
@@ -19,8 +19,10 @@ sell_strategy_b.py — B 매도전략 (전량청산 결정 엔진)  [평활 방�
   ※ 2026-11-06 가격 손절 일시 중지 — 점수 청산만 동작.
   ※ 2026-11-09 손절 켜기/끄기를 운영 스위치로 전환: kis_api/trade_switches.py 'stop_loss'
     (logs/trading_switches.json, 텔레그램 /손절 켜기|끄기). 재시작 없이 다음 판정부터 반영.
+  ※ 2026-11-20 STOP_PCT -0.14→-0.19: 상하한 ±30%(2015-06) 이후 2016~2026 손절폭 10~30% 스윕
+    (stop_analysis/results/*_pctsweep.csv) — 장중 14~15% 사이 대박종목 절벽, 15~21% 안정 구간 중앙.
 
-파라미터: SELL_THRESH=0.10, RAW_SELL_THRESH=0.0, RAW_NEG_HOLD_SEC=1800, CONFIRM_DAYS=2, SMOOTH_N=3, STOP_PCT=-0.14, STOP_SCORE_KEEP=0.60
+파라미터: SELL_THRESH=0.10, RAW_SELL_THRESH=0.0, RAW_NEG_HOLD_SEC=1800, CONFIRM_DAYS=2, SMOOTH_N=3, STOP_PCT=-0.19, STOP_SCORE_KEEP=0.60
 """
 import json, os, re, time
 from datetime import datetime as _dt, time as _dtime
@@ -63,7 +65,8 @@ def late_raw_neg_start(day=None):
     return _krx_t(LATE_RAW_NEG_START, day)
 CONFIRM_DAYS = 2       # 연속 청산구간 확인일수
 SMOOTH_N     = 3       # 평활 기간(거래일)
-STOP_PCT     = -0.14   # 가격 손절 (-14%) — 그리드 최적: -0.12→-0.14
+STOP_PCT     = -0.19   # 가격 손절 (-19%) — 2026-11-20 손절폭 스윕: -0.14→-0.19 (이전: 07-22 그리드 -0.12→-0.14)
+#   롤백: logs\sell_strategy_b.py.bak_20261120_stop19
 #   가격 손절 켜기/끄기 = 운영 스위치 stop_loss(stop_enabled()) — 2026-11-06 일시 중지 상수(STOP_ENABLED)를 2026-11-09 스위치로 대체.
 #   점수 청산(평활<임계 2일·raw<0)은 스위치와 무관하게 항상 유효. 롤백: logs\sell_strategy_b.py.bak_20261106_stopoff(손절 상시 적용 원본)
 STOP_SCORE_KEEP = 0.60 # 손절 면제 임계: total_score(raw)가 이 값 이상이면 STOP_PCT 이하라도 청산 안 함
@@ -179,7 +182,7 @@ def stop_enabled():
 
 
 def is_stop_loss(cur_price, avg_price):
-    """가격 손절(STOP_PCT, 현재 -14%) 조건만 판정 (점수·평활 무관).
+    """가격 손절(STOP_PCT, 현재 -19%) 조건만 판정 (점수·평활 무관).
     avg_price·cur_price 가 유효(>0)할 때만 True 가능. 손절 주문 직전 최신 평단
     재확인용으로도 사용된다. 스위치 stop_loss 꺼짐(일시 중지)이면 항상 False."""
     if not stop_enabled():

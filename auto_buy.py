@@ -357,6 +357,8 @@ def _build_plan(today_str, after=False):
     if not base:
         print("   ⚠️ 총자산 조회 실패 — plan 생략")
         return
+    # (2026-11-20) 이 plan 이 쓴 기준 총자산의 스냅샷 시각 — 매수 재개 후 execution_monitor 가 '재개 이후 잡은 한도'인지 확인
+    base_at = str((_load_json(_base_path(today_str), {}) or {}).get("captured", ""))
 
     # 병합 — 같은 코드는 최신값(fresh) 우선.
     merged = {}
@@ -628,6 +630,7 @@ def _build_plan(today_str, after=False):
     plan = {
         "date": today_str,
         "base": int(base),
+        "base_at": base_at,                  # (2026-11-20) 기준 총자산 스냅샷 시각(매수 재개 판정용)
         "low_mode": low,
         "credit_acct": acct_ok,              # (2026-11-09) 신용계좌 여부(kt00012) — False 면 전 종목 현금·당초 비중
         "credit_room": acct_room,            # 신용주문가능금액(삼성전자 기준, 참고)

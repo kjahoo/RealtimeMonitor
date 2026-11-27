@@ -19,7 +19,7 @@ warnings.filterwarnings("ignore")
 from config import secrets
 from kis_api import auth, inquiry, indicators, kiwoom_trading as trading
 from kis_api import kiwoom_inquiry  # 시세/지수/프로그램매매를 키움 REST로 수신 (한투 부하 분리·속도 개선)
-from kis_api import sell_strategy_b  # B 매도전략(3일 평활+2일 확인+가격 손절(-14%)+raw<0 → 전량청산)
+from kis_api import sell_strategy_b  # B 매도전략(3일 평활+2일 확인+가격 손절(STOP_PCT, -19%)+raw<0 → 전량청산)
 import buy_gate  # 보조매수(60점+ 부재 시 40점+) 공용 규칙 — promising 정리 임계
 from tensorflow.keras.models import load_model
 import pickle

@@ -80,6 +80,9 @@ LOG_DIR = secrets.LOCAL_DATA_PATH
 OWNER_ID = str(secrets.TELEGRAM_CHAT_ID)
 
 POLL_SEC  = float(getattr(secrets, "MONITOR_POLL_SEC", 4))     # 호가 폴링 주기(초)
+# (2026-11-27) kt00018(잔고) 유량 초당 1건 — 한 루프의 매수·순위교체·매도·상한가감시 틱이 잔고 원본을
+#   이 시간(초) 동안 공유(루프 시작 시 무효화 → 매수 틱은 항상 새 잔고). 롤백: logs\*.bak_20261127_kt18rl
+kt.KT00018_CACHE_SEC = 3.0
 MAX_CODES = int(getattr(secrets, "MONITOR_MAX_CODES", 15))     # 동시 감시 종목 상한(rate-limit)
 SCORE_MIN = 60.0                                              # 매수 직전 재확인 최소 점수(점) — auto_buy plan 진입기준(1안: 60점)과 통일
 SMOOTHED_SELL_THRESH = 0.10                                   # 평활 하락(청산 예정) 매수 금지 임계 — sell_strategy_b.SELL_THRESH(0.10)와 동일하게 유지(변경 시 함께 수정)
@@ -102,6 +105,7 @@ SELL_FILL_TTL  = 20                                           # 당일 매도체
 CREDIT_RETRY_SEC = 300                                        # (2026-11-09) 신용주문 거부·신용여력 부족 시 이 시간 동안 현금·당초 비중으로 대체 후 신용 재시도
 CREDIT_RATE_DEFAULT = 0.60                                    # plan 에 신용보증금율이 없을 때 신용여력 조회 구간 기본값(보수적 — kt00012 최고 구간)
 NXT_REL_GAP = 0.03                                            # (2026-11-11) NXT 애프터 매수: 시장 평균(종가 대비, 음수일 때만)보다 이 폭(3%p) 이상 더 빠진 가격 이하만 매수
+CRUMB_PCT = 1.0                                               # (2026-11-26) 자투리 기준 = plan 기준 총자산의 1%: 배분 몫·바닥난 여력이 이보다 작으면 주문 안 냄(11-27 첫 매수 예외 폐지)
 NEW_MIN_QTY = 10                                              # (2026-11-10) 신규종목: 주문 후 보유가 이 수량(목표가 더 작으면 목표 전량) 미만인 자투리 주문은 안 냄
 ETF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Data", "ETF")
 
@@ -255,6 +259,152 @@ def _waterfill(members, total):
     return {c: int(v) for c, v in out.items()}
 
 
+# ── (2026-11-27 재훈님 지시) 신용매수 한계 담보비율(/담보비율 150) ─────────────────────────────
+#   신용으로 B원을 사면 융자·담보가 B원씩 함께 늘어(이 계좌는 보증금을 대용으로 충당 → 매입금액 전액 융자, 실측)
+#   (C+B)/(L+B) ≥ r  ⇔  B ≤ (C − r·L)/(r − 1).  C = 담보총액(보수적: 키움 담보비율 ×L 과 예수금+현재가평가 중 작은 값,
+#   미결제 현금매수 대금 차감), L = 신용융자 총액(kt00018 tot_crd_loan_amt). 이 B 에서 내 신용 미체결을 빼 신용여력 상한으로 쓴다.
+_RATIO_TTL = 10.0
+_ratio_cache = {"ts": 0.0, "v": None}
+_ratio_note = {"binding": None}
+
+
+def _ratio_snapshot(force=False):
+    """{'C','L','ratio'} 또는 None(조회 실패). 10초 캐시(신용주문 직후엔 force 로 갱신)."""
+    now = time.time()
+    if not force and _ratio_cache["v"] is not None and now - _ratio_cache["ts"] < _RATIO_TTL:
+        return _ratio_cache["v"]
+    try:
+        dep = kt._post("kt00001", "/api/dostk/acnt", {"qry_tp": "3"})
+        top = kt._post("kt00018", "/api/dostk/acnt", {"qry_tp": "2", "dmst_stex_tp": "KRX"})
+    except Exception:
+        dep = top = None
+    if not dep or dep.get("return_code") != 0 or not top or top.get("return_code") != 0 or "tot_crd_loan_amt" not in top:
+        return _ratio_cache["v"] if (_ratio_cache["v"] is not None and now - _ratio_cache["ts"] < 120) else None
+    P = kt._pint
+    entr, d2 = P(dep.get("entr")), P(dep.get("d2_entra"))
+    L = P(top.get("tot_crd_loan_amt"))
+    try:
+        rb = float(str(dep.get("crd_grnt_rt") or "0").strip() or 0) / 100.0
+    except ValueError:
+        rb = 0.0
+    c_cur = entr + P(top.get("tot_evlt_amt"))
+    C = min(rb * L, c_cur) if (L > 0 and rb > 0) else c_cur
+    C -= max(0, entr - d2)                     # 미결제 현금매수 대금(결제일에 예수금에서 빠짐)
+    v = {"C": C, "L": L, "ratio": (C / L) if L > 0 else None, "broker": rb}
+    _ratio_cache.update(ts=now, v=v)
+    return v
+
+
+# (11-27 검토 반영) 키움은 장중 새로 산 주식도 '전일종가'로 담보 평가 → 오늘 오른 종목을 B원 사면 융자는 B 늘지만
+#   담보는 B×(전일종가/매수가)=B·f 만 는다. 따라서 B ≤ (C − r·L − Σ미체결_j·(r − f_j)) / (r − f).  f = min(1, 전일종가/가격).
+#   전일종가를 모르면 상한가(+30%) 가정 f = 1/1.3 (보수적).
+_WORST_F = 1.0 / 1.3
+_base_px = {"day": None, "px": {}, "tried": {}}
+
+
+def _ratio_limit():
+    lim = trade_switches.get_num("credit_ratio_min")
+    return lim if (lim and math.isfinite(lim) and 100 < lim <= 500) else None
+
+
+def _prefetch_base(codes):
+    """종목별 KRX 기준가(=전일종가)를 하루 1회 묶음 조회해 캐시(실패 종목은 60초 뒤 재시도)."""
+    day = datetime.now().strftime("%Y%m%d")
+    if _base_px["day"] != day:
+        _base_px.update(day=day, px={}, tried={})
+    now = time.time()
+    need = [c for c in {_fmt(x) for x in codes}
+            if c not in _base_px["px"] and now - _base_px["tried"].get(c, 0) > 60]
+    if not need:
+        return
+    for c in need:
+        _base_px["tried"][c] = now
+    try:
+        q = kt.fetch_quotes_multi(need, suffix="")
+    except Exception:
+        q = {}
+    for c, v in (q or {}).items():
+        if int((v or {}).get("base", 0) or 0) > 0:
+            _base_px["px"][_fmt(c)] = int(v["base"])
+
+
+def _f_of(code, price):
+    b = _base_px["px"].get(_fmt(code), 0)
+    if b <= 0 or not price or price <= 0:
+        return _WORST_F
+    return min(1.0, b / float(price))
+
+
+def _ratio_cap(limit_pct, inflight_items, f):
+    """한계 담보비율 limit_pct(%)를 지키며 더 살 수 있는 신용 매수액(원). inflight_items [(code, 금액, 가격)] = 내 신용 미체결.
+       f = 이번에 살 주식의 담보 인정 비율(전일종가/가격, ≤1). 조회 실패·비정상 값 None."""
+    s = _ratio_snapshot()
+    if s is None:
+        return None, None
+    r = float(limit_pct) / 100.0
+    f = min(1.0, max(0.0, float(f)))
+    num = s["C"] - r * s["L"] - sum(max(0, a) * (r - _f_of(c, p)) for c, a, p in (inflight_items or []))
+    cap = num / (r - f) if r > f else None
+    if cap is None or not math.isfinite(cap):
+        return None, s
+    return max(0, int(cap)), s
+
+
+def _credit_room(code, rate, inflight_items=None, price=None, f=None):
+    """kt.fetch_credit_room + (설정 시) 한계 담보비율 상한. 반환 (room, why) — 기존과 같은 규약.
+       f 를 주지 않으면 이 종목·가격의 담보 인정 비율로 계산."""
+    room, why = kt.fetch_credit_room(code, rate)
+    lim = _ratio_limit()
+    if room is None or lim is None:
+        return room, why
+    if f is None:
+        _prefetch_base([code])
+        f = _f_of(code, price)
+    cap, s = _ratio_cap(lim, inflight_items, f)
+    if cap is None:
+        return None, "조회 실패"                   # 담보비율 모르면 신용매수 보류(현금 대체 없음)
+    if cap < room:
+        rt = f"{s['ratio'] * 100:.1f}%" if s.get("ratio") else "-"
+        return cap, f"{why} · 담보비율 한도 {lim:.0f}%(예상 {rt}) → 신용 {cap:,}원까지"
+    return room, why
+
+
+def _ratio_report(report, inflight_items, f, thr):
+    """한도가 걸리기 시작/풀릴 때 텔레그램 1회 알림. 걸림 = 한도 여력 < thr(신용 소진 판정과 같은 기준),
+       풀림 = 2×thr 이상(작은 가격 변동에 알림·모드가 오락가락하지 않게)."""
+    lim = _ratio_limit()
+    if lim is None:
+        _ratio_note["binding"] = None
+        return
+    cap, s = _ratio_cap(lim, inflight_items, f)
+    if cap is None:
+        return
+    prev = _ratio_note["binding"]
+    binding = (cap < thr) if not prev else (cap < 2 * thr)
+    if binding != prev:
+        if binding or prev is not None:
+            rt = f"{s['ratio'] * 100:.1f}%" if s.get("ratio") else "-"
+            report.append(f"🛡️ 담보비율 한도 {lim:.0f}% 도달(예상 {rt}) — 신용매수 중단(신용가능 종목도 현금으로)" if binding
+                          else f"🛡️ 담보비율 여유 회복(예상 {rt}, 한도 {lim:.0f}%) — 신용 약 {cap:,}원까지 매수 가능")
+        _ratio_note["binding"] = binding
+
+
+def _crumb_block(qty, price, remaining, crumb, budget_amt, room_amt, bought, avail=None):
+    """(2026-11-26) 자투리 주문이면 사유("budget"|"room"), 아니면 None.
+       목표를 마저 채우는 주문(qty==remaining)·호가 잔량에 묶인 주문(qty==avail, 얇은 호가 sweep)은 항상 허용.
+       나머지는 수량을 묶은 한도로 판정(주문액이 아니라 한도 금액 기준 — 몫이 crumb 이상이면 고가주 1주도 허용):
+         room   — 실시간 여력(신용주문가능·주문가능현금)이 묶었고 그 여력이 crumb 미만 = 여력 바닥 부스러기
+         budget — 비중 배분 몫이 묶었고 그 몫이 crumb 미만 = 배분 끝자락·체결가 차액·작은 풀이 여러 종목에 잘게 나뉜 몫
+       (2026-11-27 재훈님 지시) '오늘 첫 매수는 몫이 작아도 허용' 예외 폐지 — 11-27 09:06 신용여력 150만이 15종목에
+       12만씩 나뉘어 보유종목 5개가 1~5주씩 산 사례. 몫이 전부 자투리면 그 돈은 여력이 커질 때까지 쉰다(bought 인자는 미사용).
+       crumb ≤ 0 이면 비활성."""
+    if crumb <= 0 or qty < 1 or qty >= remaining or (avail is not None and qty >= avail):
+        return None
+    if room_amt // price < budget_amt // price:
+        return "room" if room_amt < crumb else None
+    return "budget" if budget_amt < crumb else None
+
+
 def _new_small(t, held, qty, target_qty):
     """(2026-11-10) 신규종목(장 시작 시 미보유) 자투리 주문이면 최소 보유 수량을, 아니면 0 을 반환.
        자투리 = 이번 주문 후 보유 < min(NEW_MIN_QTY, 목표수량). 호가 잔량·예산 끝자락으로 1~2주씩 담겨
@@ -296,6 +446,70 @@ def _nxt_cancel_open(today_str, why):
         _save_json(_exec_path(today_str), ex)
     if lines:
         _send_owner("🌙 NXT 애프터 신용매수\n" + "\n".join(lines))
+
+
+def _cancel_all_buys(today_str, why):
+    """(2026-11-20) 일시 매수정지: 직전 틱에 낸 매수주문(정규장·NXT, 현금·신용) 잔량을 모두 취소. 취소 실패면 다음 틱 재시도.
+       반환 = 취소 알림 줄 목록."""
+    ex = _load_json(_exec_path(today_str), None)
+    if not isinstance(ex, dict) or ex.get("date") != today_str:
+        return []
+    changed, lines = False, []
+    for c, cst in (ex.get("codes") or {}).items():
+        if not (cst or {}).get("open_order_no"):
+            continue
+        c6 = _fmt(c)
+        opens = kt.fetch_open_buy_orders(c6, strict=True)
+        if opens is None:
+            continue                         # 조회 실패 → 주문 추적 유지, 다음 틱 재시도(취소 못 한 채 기록만 지우지 않음)
+        mine = next((x for x in opens if x["order_no"] == cst["open_order_no"]), None)
+        if mine is not None and mine.get("remaining_qty"):
+            if not kt.cancel_order(cst["open_order_no"], c6, mine["remaining_qty"],
+                                   credit=bool(cst.get("open_order_credit")), stex=cst.get("open_order_stex") or None):
+                continue                     # 취소 실패 → 다음 틱 재시도
+            lines.append(f"🚫 미체결취소 {_hold_names.get(c6, '')}({c6}) 잔량 {mine['remaining_qty']}주 — {why}")
+        cst["open_order_no"] = ""; cst["open_order_qty"] = 0; cst["open_order_price"] = 0
+        cst["open_order_credit"] = False; cst["open_order_stex"] = ""
+        cst.pop("close_buy_hold", None)
+        changed = True
+    if changed:
+        _save_json(_exec_path(today_str), ex)
+    return lines
+
+
+_resume_kick = {"ts": 0.0}
+RESUME_KICK_SEC = 90        # 재개 후 새 plan 이 안 나오면 auto_buy 재실행 간격(초)
+
+
+def _resume_wait(today_str, plan, nxt=False):
+    """(2026-11-20) 매수 재개 직후: 재개 이후 다시 잡은 기준 총자산(매수한도)으로 만든 plan 이 나올 때까지 매수 대기. 대기면 True.
+       판정 = plan 의 기준 총자산 스냅샷 시각(base_at) ≥ 재개 시각 — 재개 순간 이미 돌던 auto_buy 가 옛 한도로 쓴 plan 은 통과 못 함.
+       대기가 RESUME_KICK_SEC 넘게 이어지면(텔레그램이 띄운 auto_buy 실패·락 경합 등) auto_buy 를 직접 다시 실행(NXT 창이면 --after)."""
+    rz = _load_json(_p(f"{today_str}_buy_resume.json"), None)
+    if not isinstance(rz, dict) or not rz.get("ts"):
+        return False
+    rts = float(rz["ts"])
+    try:
+        bts = datetime.strptime(str(plan.get("base_at", "")), "%Y-%m-%d %H:%M:%S").timestamp()
+    except Exception:
+        bts = 0.0
+    if bts >= rts - 1:                      # 초 단위 기록 → 1초 여유
+        return False
+    _log_once("resume", f"  ⏳ 매수 재개({rz.get('at', '')}) — 새 매수한도로 plan 재산출 대기(현재 plan 한도 시각 {plan.get('base_at') or '-'})")
+    now = time.time()
+    if now - rts > RESUME_KICK_SEC and now - _resume_kick["ts"] > RESUME_KICK_SEC:
+        _resume_kick["ts"] = now
+        try:
+            import subprocess
+            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_buy.py")]
+                             + (["--after"] if nxt else []),
+                             cwd=os.path.dirname(os.path.abspath(__file__)),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            print(f"  🔁 매수 재개 후 plan 미갱신 → auto_buy 재실행{' (--after)' if nxt else ''}", flush=True)
+        except Exception as e:
+            print(f"  ⚠️ auto_buy 재실행 실패: {e}", flush=True)
+    return True
 
 
 def _credit_off(cst, code, name, why, report, key=None, nxt=False):
@@ -361,6 +575,14 @@ def _tick(today_str, session="KRX"):
         _rot_need = []
     if not getattr(secrets, "AUTO_BUY_ENABLED", False):
         return
+    # (2026-11-20) 일시 매수정지(/매수정지 — 장중 출금 등): 미체결 매수주문 취소, 새 매수 없음(순위교체 매도도 _rot_need 비어 안 돎)
+    if not trade_switches.get("buy"):
+        if nxt or kt.is_market_open() or kt.is_post_close():
+            lines = _cancel_all_buys(today_str, "일시 매수정지")
+            if lines:
+                _send_owner("⏸️ 일시 매수정지\n" + "\n".join(lines))
+        _log_once("paused", "  ⏸️ 일시 매수정지 중(/매수재개 로 재개)")
+        return
     if nxt:
         win = kt.is_nxt_after_buy_window()
         sw_on = trade_switches.get("nxt_buy") and trade_switches.get("credit_buy")
@@ -383,6 +605,13 @@ def _tick(today_str, session="KRX"):
     targets = plan.get("targets") or {}
     if not targets:
         return
+    if _resume_wait(today_str, plan, nxt):
+        return
+    # (2026-11-26) 자투리 기준 = 오늘 plan 기준 총자산 × CRUMB_PCT%. 이 금액 미만의 예산·여력 한도 주문은 안 냄(base 없으면 0=비활성)
+    try:
+        crumb = int(float(plan.get("base") or 0) * CRUMB_PCT / 100)
+    except (TypeError, ValueError):
+        crumb = 0
 
     # 보유잔고·현금 1회 조회(전 종목 공용)
     holdings = kt.fetch_all_holdings()
@@ -446,7 +675,7 @@ def _tick(today_str, session="KRX"):
     credit_on = trade_switches.get("credit_buy")    # (2026-11-09) 신용매수 우선 스위치 — 끄면 이번 틱부터 전 종목 현금·당초 비중
 
     # (2026-11-13 재훈님 지시) 정규장 신용 소진: 신용주문가능금액(+내 신용 미체결)으로 어떤 신용 종목도 1주를 못 사면
-    #   이번 틱은 신용가능 여부와 무관하게 전 종목을 현금·당초 비중(cash_target_qty)으로 — 현금 풀에서 비중 비례로 함께 배분.
+    #   이번 틱은 신용가능 여부와 무관하게 전 종목을 현금으로 — 신용가능 종목은 2배 목표·2배 비중 그대로(11-13 재훈님 지시), 현금 풀에서 비중 비례로 함께 배분.
     #   (종전: 신용 종목은 신용불가 종목 배분 후 남은 현금만 받음.) 보증금율 구간별로 조회해 모두 부족할 때만. 조회 실패 = 판정 보류.
     credit_dry, credit_pre = False, {}
     if not nxt and credit_on:
@@ -459,8 +688,7 @@ def _tick(today_str, session="KRX"):
             px = int(t.get("promising_price", 0) or 0)
             if (not t.get("credit") or px <= 0 or t.get("await_eval")
                     or held_map.get(c6, 0) >= int(t.get("target_qty", 0) or 0)
-                    or _now < float((codes_state.get(c6) or {}).get("credit_off_until", 0) or 0)
-                    or c6 in sell_warn):
+                    or c6 in sell_warn):       # (신용 대기 credit_off 종목도 포함 — 여력 부족 대기면 소진 판정 대상)
                 continue
             sc = live_scores.get(c6)
             if sc is None or sc < float(t.get("min_score", SCORE_MIN) or SCORE_MIN):
@@ -480,21 +708,22 @@ def _tick(today_str, session="KRX"):
                             if (v or {}).get("open_order_no") and (v or {}).get("open_order_credit")))
             dry_all, rooms, failed = True, [], False
             for r, mpx in _rates.items():
-                room_r, why_r = kt.fetch_credit_room(_code0[r], r)
+                room_r, why_r = _credit_room(_code0[r], r, _cinf)
                 credit_pre[r] = (room_r, why_r)
                 if room_r is None:
                     dry_all = False
                     failed = failed or why_r == "조회 실패"
-                elif int(room_r) + _cinf >= mpx:
+                elif int(room_r) + _cinf >= max(mpx, crumb):   # (2026-11-26) 여력이 자투리뿐이면 소진으로(신용·현금 둘 다 못 사고 멈추지 않게)
                     dry_all = False
                 if room_r is not None:
                     rooms.append(int(room_r))
             # 통신 실패 = 판정 보류(직전 상태 유지, 알림 없음) — 실패 한 번에 전환·복귀 알림이 오가지 않도록
             credit_dry = bool(exec_state.get("credit_dry")) if failed else dry_all
+            _ratio_report(report, _cinf)                # (11-27) 담보비율 한도 걸림/풀림 알림(살 신용 종목이 있을 때만 조회)
             if not failed and credit_dry != bool(exec_state.get("credit_dry")):
                 exec_state["credit_dry"] = credit_dry
                 changed = True
-                report.append(f"💳 신용주문가능 {max(rooms or [0]):,}원 — 신용 소진 → 신용가능 종목도 현금·당초 비중으로 배분"
+                report.append(f"💳 신용주문가능 {max(rooms or [0]):,}원 — 신용 소진 → 신용가능 종목도 현금으로 2배 목표까지 배분"
                               f"(주문가능현금 {cash:,}원)" if credit_dry else
                               f"💳 신용주문가능 {max(rooms or [0]):,}원 회복 → 신용가능 종목 신용매수 재개")
 
@@ -506,6 +735,8 @@ def _tick(today_str, session="KRX"):
         uc = (ct and credit_on and not credit_dry
               and time.time() >= float(cs.get("credit_off_until", 0) or 0))
         tq = int(t.get("target_qty", 0) or 0)
+        if ct and credit_on and credit_dry:
+            return False, tq        # (2026-11-13 재훈님 지시) 신용 소진 → 현금으로 2배 목표까지(신용 여력 회복 시 신용 복귀)
         if not uc and (ct or nxt):
             tq = 0 if nxt else int(t.get("cash_target_qty", 0) or 0)
         return uc, tq
@@ -556,6 +787,7 @@ def _tick(today_str, session="KRX"):
     committed   = 0      # 상위 AI 유효 현금종목이 예약한 현금(각자 잔여목표금액)
     local_spent = 0      # 이번 틱에 새로 발주한 현금 매수액(미수 방지 로컬 차감)
     credit_inflight  = _inflight(True)
+    credit_inflight0 = credit_inflight   # (2026-11-26) 틱 시작 때 내 신용 미체결 — 있으면 틱 초 신용여력 값이 낡았을 수 있음
     credit_base      = None   # 신용 예산 기준 = 신용주문가능(틱당 첫 신용 종목에서 1회 조회) + 내 신용 미체결
     credit_room0     = 0
     credit_committed = 0      # 상위 신용 종목이 예약한 신용 매수액
@@ -571,6 +803,11 @@ def _tick(today_str, session="KRX"):
     #   점수 미달·청산예정(평활)·당일매도 재매수 불가 종목은 배분에서 제외. NXT 애프터는 종전 규칙(지금 살 수 있는 종목 순).
     alloc_credit, alloc_cash, alloc_extra = {}, {}, {}
     credit_err = ""
+
+    def _cr_crumb(c6, cb, px, rem):
+        """(2026-11-26) 신용 종목의 신용 몫이 자투리(1주 이상·crumb 미만, 목표 미달) → 신용 몫 소진으로 취급(현금 보충 경로로).
+           (2026-11-27) 오늘 첫 매수 여부와 무관(첫 매수 예외 폐지)."""
+        return crumb > 0 and px > 0 and px <= cb < crumb and cb // px < rem
     if not nxt:
         tmap6 = {_fmt(c): t for c, t in targets.items()}
         # 하루 기준 배분(2026-11-11 검토 반영): 매 틱 '남은 돈'만 나누면 살 수 있는 종목이 틱마다 새 몫을 받아
@@ -593,7 +830,8 @@ def _tick(today_str, session="KRX"):
             m_px[c6] = px
             spent[c6] = min(b_sh, need0) * px
             cur_need[c6] = (tq - h) * px
-            w = float(t.get("alloc", 0) or 0) if uc else float(t.get("base_alloc") or t.get("alloc") or 0)
+            w = (float(t.get("alloc", 0) or 0) if uc or (credit_dry and credit_on and t.get("credit"))   # 신용 소진 = 2배 비중
+                 else float(t.get("base_alloc") or t.get("alloc") or 0))
             (m_credit if uc else m_cash)[c6] = (w or 1.0, need0 * px)   # 비중 없는 구버전 plan → 동일 가중
 
         def _budgets(members, free, pre=None):
@@ -608,7 +846,7 @@ def _tick(today_str, session="KRX"):
             c0 = next(iter(m_credit))
             _r0 = float(tmap6[c0].get("credit_rate") or CREDIT_RATE_DEFAULT)
             room0, why0 = (credit_pre[_r0] if _r0 in credit_pre      # 위 신용 소진 판정 때 조회한 값 재사용
-                           else kt.fetch_credit_room(c0, _r0))
+                           else _credit_room(c0, _r0, credit_inflight))
             if room0 is None:
                 credit_err = "조회 실패" if why0 == "조회 실패" else (why0 or "신용여력 조회 거부")
             else:
@@ -632,10 +870,11 @@ def _tick(today_str, session="KRX"):
             m_extra = {}
             for c6 in m_credit:
                 t = tmap6[c6]; px = m_px[c6]; h = held_map.get(c6, 0)
-                if alloc_credit.get(c6, 0) >= px:
+                _cb6 = alloc_credit.get(c6, 0)
+                if _cb6 >= px and not _cr_crumb(c6, _cb6, px, int(t.get("target_qty", 0) or 0) - h):
                     continue                                # 신용으로 살 종목 — 현금 보충 몫 불필요(안 쓰면 잠김)
                 ex_need = max(0, int(t.get("cash_target_qty", 0) or 0) - h) * px
-                if ex_need > 0:
+                if ex_need >= max(1, crumb):                # (2026-11-26) 1배 목표까지 자투리만 남았으면 현금 보충 안 함
                     m_extra[c6] = (float(t.get("base_alloc") or t.get("alloc") or 0) or 1.0, ex_need)
             alloc_extra = _waterfill(m_extra, leftover)
         if m_cash and base_cash < min(m_px[c] for c in m_cash) and exec_state.get("cash_short") != cash:
@@ -681,6 +920,7 @@ def _tick(today_str, session="KRX"):
         if held > cst["held_seen"]:
             delta = held - cst["held_seen"]
             cst["bought"] += delta
+            _ratio_cache["ts"] = 0.0          # (11-27) 체결로 융자·담보가 바뀜 → 담보비율 한도 다음 조회 때 새로
             report.append(f"✅ 체결 {name}({code}) +{delta}주 → 보유 {held}/{target_qty}주")
             _log_once(f"buy:{code}", f"  ✅ 체결 {name}({code}) +{delta}주 → 보유 {held}/{target_qty}")
         if held != cst["held_seen"]:
@@ -709,7 +949,17 @@ def _tick(today_str, session="KRX"):
                                   f"{cst['open_order_qty']}주×{cst['open_order_price']:,}원 · 종가 체결 대기(장마감 후 결과 알림)")
                 _log_once(f"buy:{code}", f"  🕒 {name}({code}) 동시호가 — 주문 유지, 종가 체결 대기")
                 continue
-            opens = kt.fetch_open_buy_orders(code)
+            opens = kt.fetch_open_buy_orders(code, strict=True)
+            if opens is None:
+                # (2026-11-27 검토 반영) 미체결 조회 실패 → 주문이 아직 살아 있을 수 있으니 추적 유지(중복주문·담보비율 한도 초과 방지).
+                #   종전엔 [] 로 보고 '해소'로 지워 같은 몫을 다시 주문할 수 있었다. 다음 틱 재확인.
+                if remaining >= 1:
+                    if use_credit:
+                        credit_committed += remaining_amt
+                    else:
+                        committed += remaining_amt
+                _log_once(f"buy:{code}", f"  ⚠️ {name}({code}) 미체결 조회 실패 — 주문 추적 유지, 다음 틱 재확인")
+                continue
             mine = next((x for x in opens if x["order_no"] == cst["open_order_no"]), None)
             if mine is not None:
                 rem = mine.get("remaining_qty", 0)
@@ -717,7 +967,17 @@ def _tick(today_str, session="KRX"):
                                            credit=bool(cst.get("open_order_credit")),   # 신용매수 주문은 kt10009
                                            stex=cst.get("open_order_stex") or None):    # NXT 애프터 주문은 NXT 로 취소
                     report.append(f"🚫 미체결취소 {name}({code}) 잔량 {rem}주×{int(cst.get('open_order_price') or price):,}원")
-                # 취소 실패면 다음 틱 재시도(중복주문 방지 위해 그대로 둠)
+                elif rem:
+                    # 취소 실패 → 다음 틱 재시도(중복주문 방지 위해 추적 그대로 둠 — 11-27 검토: 종전엔 아래에서 지워졌음)
+                    if remaining >= 1:
+                        if use_credit:
+                            credit_committed += remaining_amt
+                        else:
+                            committed += remaining_amt
+                    _log_once(f"buy:{code}", f"  ⚠️ {name}({code}) 미체결 취소 실패 — 추적 유지, 다음 틱 재시도")
+                    continue
+            if cst.get("open_order_credit"):
+                _ratio_cache["ts"] = 0.0          # (11-27) 신용주문 해소(체결·취소) → 담보비율 한도 새로 조회
             if cst.get("open_order_credit") and credit_base is None:
                 # 신용여력을 아직 이번 틱에 조회하지 않음 → 이 주문은 지금 취소(여력에 복귀)됐거나 체결(잔여에 반영)됨.
                 #   조회 시 되더하는 '내 신용 미체결'에서 빼 이중 계산 방지(2026-11-09 검토 반영).
@@ -804,9 +1064,15 @@ def _tick(today_str, session="KRX"):
                 changed |= _credit_off(cst, code, name, credit_err, report, key="room")
                 continue
             cbudget = alloc_credit.get(code, 0) if use_credit else 0
-            if use_credit and cbudget < price:
+            if use_credit and (cbudget < price or _cr_crumb(code, cbudget, price, remaining)):
+                # (11-26) 오늘 산 종목의 신용 몫이 자투리 → 신용 몫 소진과 같이 현금 보충(1배)으로
                 xb = alloc_extra.get(code, 0)
                 c_rem = int(t.get("cash_target_qty", 0) or 0) - held
+                if c_rem * price < crumb:
+                    # (2026-11-26) 신용 몫 소진 + 1배(현금) 목표까지 자투리만 남음 → 생략(솔브레인 신용 22주 뒤 현금 1주 같은 꼬리 방지)
+                    _log_once(f"buy:{code}", f"  🪙 {name}({code}) 신용 몫 소진 · 1배 목표까지 {max(c_rem, 0)}주"
+                                             f"({max(c_rem, 0) * price:,}원 < 자투리 {crumb:,}원) — 생략")
+                    continue
                 if t.get("new") and c_rem >= 1 and xb < c_rem * price and not _is_closing_auction():
                     # 신용여력 부족 신규종목의 현금 보충분도 모자라면 순위교체 매도 후보(당초 비중 1배 기준)
                     _rot_need.append({"code": code, "name": name, "remaining": c_rem, "price": price, "budget": xb})
@@ -825,9 +1091,18 @@ def _tick(today_str, session="KRX"):
                     continue
             elif not use_credit:
                 budget = alloc_cash.get(code, 0)
-                if t.get("new") and budget < remaining_amt and not _is_closing_auction():
+                # 신용 소진으로 현금 2배 목표를 사는 신용 종목도 순위교체 매도 자금은 당초 비중(1배)분까지만(종전 위험수준 유지)
+                rot_rem = (min(remaining, int(t.get("cash_target_qty", 0) or 0) - held)
+                           if credit_dry and t.get("credit") else remaining)
+                if credit_on and t.get("credit") and not credit_dry and remaining * price < crumb:
+                    # (2026-11-26) 신용 대기(credit_off)로 1배 현금 목표가 된 신용 종목 — 남은 게 자투리뿐이면 생략
+                    _log_once(f"buy:{code}", f"  🪙 {name}({code}) 1배 현금 목표까지 {remaining}주"
+                                             f"({remaining * price:,}원 < 자투리 {crumb:,}원) — 생략")
+                    continue
+                if (t.get("new") and rot_rem >= 1 and budget < rot_rem * price and rot_rem * price >= crumb
+                        and not _is_closing_auction()):
                     # 신규종목 배분액 부족 → 순위교체 매도 후보(기존 보유 추가매수는 기록 안 함)
-                    _rot_need.append({"code": code, "name": name, "remaining": remaining,
+                    _rot_need.append({"code": code, "name": name, "remaining": rot_rem,
                                       "price": price, "budget": budget})
                 if budget < price:
                     _log_once(f"buy:{code}", f"  ⏸️ {name}({code}) 현금 배분 {budget:,}원<{price:,}원/주 — 대기")
@@ -835,7 +1110,7 @@ def _tick(today_str, session="KRX"):
         elif use_credit:
             # NXT 애프터 신용 풀: 신용주문가능금액(틱당 1회)
             if credit_base is None:
-                room0, why0 = kt.fetch_credit_room(code, crate)
+                room0, why0 = _credit_room(code, crate, credit_inflight)
                 if room0 is None:
                     if why0 != "조회 실패":      # 증권사 거부(신용계좌 아님 등) → 잠시 현금·당초 비중(NXT 는 대기)
                         changed |= _credit_off(cst, code, name, why0, report, key="room", nxt=nxt)
@@ -861,7 +1136,7 @@ def _tick(today_str, session="KRX"):
         #    종가 체결(15:30)을 기다린다. 취소/재주문 없음. 체결 여부는 장마감 후 1회 알림.
         if not nxt and _is_closing_auction():
             if use_credit:
-                room, why = kt.fetch_credit_room(code, crate)
+                room, why = _credit_room(code, crate, _inflight(True))
                 if room is None and why == "조회 실패":
                     continue                     # 통신 실패 → 다음 틱 재시도(현금 대체 안 함)
                 if (room or 0) < price:          # 이 종목 보증금율 구간의 실시간 신용여력 부족 → 잠시 현금·당초 비중
@@ -873,6 +1148,15 @@ def _tick(today_str, session="KRX"):
                     continue
                 if _new_small(t, held, qty, target_qty):
                     _log_once(f"buy:{code}", f"  🪙 {name}({code}) 동시호가 신규 자투리 {qty}주(보유 {held}주) — 매수 안 함")
+                    continue
+                _cb = _crumb_block(qty, price, remaining, crumb, cbudget, min(room, credit_room0 - local_credit),
+                                   int(cst.get("bought", 0) or 0))
+                if _cb == "room":
+                    # 신용여력 바닥 부스러기 → 잠시 현금·당초 비중으로(동시호가는 주문을 유지하므로 여력값이 실제값)
+                    changed |= _credit_off(cst, code, name, f"신용주문가능 {room:,}원 — 자투리만 남음", report, key="room")
+                    continue
+                if _cb:
+                    _log_once(f"buy:{code}", f"  🪙 {name}({code}) 동시호가 신용 자투리(남은 몫 {cbudget:,}원 < {crumb:,}원) — 매수 안 함")
                     continue
                 res = kt.place_credit_buy_order(code, qty, price)
             else:
@@ -886,6 +1170,9 @@ def _tick(today_str, session="KRX"):
                     continue
                 if _new_small(t, held, qty, target_qty):
                     _log_once(f"buy:{code}", f"  🪙 {name}({code}) 동시호가 신규 자투리 {qty}주(보유 {held}주) — 매수 안 함")
+                    continue
+                if _crumb_block(qty, price, remaining, crumb, budget, cash_room, int(cst.get("bought", 0) or 0)):
+                    _log_once(f"buy:{code}", f"  🪙 {name}({code}) 동시호가 자투리 {qty}주(남은 몫·현금 < {crumb:,}원) — 매수 안 함")
                     continue
                 res = kt.place_buy_order(code, qty, price)
             ctag = "신용 " if use_credit else ""
@@ -934,7 +1221,7 @@ def _tick(today_str, session="KRX"):
 
         if use_credit:
             # ── 신용: 주문 직전 신용주문가능금액(kt00012) 실시간 확인 = 신용 하드 한도.
-            room, why = kt.fetch_credit_room(code, crate)
+            room, why = _credit_room(code, crate, _inflight(True))
             if room is None and why == "조회 실패":
                 continue                     # 통신 실패 → 이 종목만 이번 틱 건너뜀(현금 대체 안 함)
             if (room or 0) < price:          # 이 종목 보증금율 구간의 실시간 신용여력 부족
@@ -949,6 +1236,16 @@ def _tick(today_str, session="KRX"):
             _nm = _new_small(t, held, qty, target_qty)
             if _nm:
                 _log_once(f"buy:{code}", f"  🪙 {name}({code}) 신규 자투리 {qty}주(보유 {held}주) — 보유 {_nm}주 미만이라 대기")
+                continue
+            _cb = _crumb_block(qty, price, remaining, crumb, cbudget, min(room, credit_room0 - local_credit),
+                               int(cst.get("bought", 0) or 0), avail)
+            if _cb == "room" and credit_inflight0 <= 0:
+                # (2026-11-26) 신용여력 바닥 부스러기 → 신용 대기 후 현금·당초 비중으로(정규장), NXT 는 신용 대기
+                changed |= _credit_off(cst, code, name, f"신용주문가능 {room:,}원 — 자투리만 남음", report, key="room", nxt=nxt)
+                continue
+            if _cb:
+                # 남은 몫 자투리, 또는 틱 시작 때 내 신용 미체결이 있어 여력값이 낡았을 수 있음 → 대기(다음 틱 재판정)
+                _log_once(f"buy:{code}", f"  🪙 {name}({code}) 신용 자투리 {qty}주({_cb}: 몫 {cbudget:,}원 · 자투리 {crumb:,}원) — 대기")
                 continue
             ostex = "NXT" if nxt else "SOR"
             res = kt.place_credit_buy_order(code, qty, price, stex=ostex)
@@ -966,6 +1263,9 @@ def _tick(today_str, session="KRX"):
             _nm = _new_small(t, held, qty, target_qty)
             if _nm:
                 _log_once(f"buy:{code}", f"  🪙 {name}({code}) 신규 자투리 {qty}주(보유 {held}주) — 보유 {_nm}주 미만이라 대기")
+                continue
+            if _crumb_block(qty, price, remaining, crumb, budget, cash_room, int(cst.get("bought", 0) or 0), avail):
+                _log_once(f"buy:{code}", f"  🪙 {name}({code}) 자투리 {qty}주(남은 몫 {budget:,}원·현금 {cash_room:,}원 · 자투리 {crumb:,}원) — 대기")
                 continue
             ostex = "SOR"
             res = kt.place_buy_order(code, qty, price, stex=ostex)   # 정규장 sweep 은 SOR(KRX/NXT 최선 라우팅)
@@ -1700,6 +2000,241 @@ def _sell_tick(today_str):
         _send_owner("📤 실시간 sweep 매도\n" + "\n".join(report))
 
 
+# ── (2026-11-23) 신용 물량 일괄매도(텔레그램 /신용매도 → 확인) ──────────────────
+#   명령 파일 {날짜}_credit_sell_cmd.json(telegram_chat 이 씀: id·prices{code: 기준가}·names·cancel)을 읽어
+#   신용융자 트랜치(crd_tp 01·03)만 '기준가(확인 시점 현재가) 이상 매수호가' sweep 으로 매도. 현금·담보 물량은 안 판다.
+#   미체결은 걸어두지 않고 다음 틱에 취소 후 재발주, 동시호가엔 기준가 지정가 1회 후 종가 체결 대기. 상태 {날짜}_credit_sell_exec.json.
+CS_RETRY_SEC = 30          # 주문 거부 트랜치 재시도 간격(초)
+_cs_turn = [0]             # 호가 대기 종목이 많을 때 MAX_CODES 씩 돌아가며 처리
+
+
+def _cs_cmd_path(d):  return _p(f"{d}_credit_sell_cmd.json")
+def _cs_exec_path(d): return _p(f"{d}_credit_sell_exec.json")
+
+
+def _is_credit_tranche(p):
+    return str(p.get("crd_type") or "").strip() in ("01", "03")
+
+
+def _cs_cancel_orders(st, report):
+    """상태에 기록된 신용매도 미체결 전부 취소. 조회·취소 실패 종목은 기록 유지(다음 틱 재시도). 전부 정리됐으면 True."""
+    clear = True
+    for code, cs in (st.get("codes") or {}).items():
+        left = []
+        ods = list(cs.get("open_orders") or [])
+        if not ods:
+            continue
+        opens = kt.fetch_open_sell_orders(code, strict=True)
+        if opens is None:
+            clear = False
+            continue
+        for od in ods:
+            mine = next((x for x in opens if x["order_no"] == od.get("no")), None)
+            if mine is not None and mine.get("remaining_qty", 0) > 0:
+                if kt.cancel_order(od["no"], code, mine["remaining_qty"], od.get("loan_dt", ""), credit=True):
+                    st.setdefault("cancelled", []).append(od["no"])
+                    report.append(f"🚫 신용매도 미체결취소 {cs.get('name', '')}({code}) 잔량 {mine['remaining_qty']}주")
+                else:
+                    left.append(od)
+        cs["open_orders"] = left
+        if left:
+            clear = False
+    return clear
+
+
+def _cs_holdings():
+    """잔고 트랜치 맵. 조회 실패·'빈 잔고' 응답이 계좌 합계와 어긋나면 None(전량 체결로 오판 방지)."""
+    tm = kt.fetch_holdings_tranche_map()
+    if tm is None:
+        return None
+    if not tm:
+        tot = kt.fetch_stock_totals()
+        if not (tot and tot["pur"] == 0 and tot["evlt"] == 0):
+            return None
+    return tm
+
+
+def _credit_sell_close_report(today_str):
+    """장마감 후 1회: 종가 체결까지 반영한 종목별 매도·잔여 수량과 매수정지 상태를 알리고 작업 종료."""
+    cmd = _load_json(_cs_cmd_path(today_str), None)
+    if not isinstance(cmd, dict) or cmd.get("date") != today_str or not cmd.get("id"):
+        return
+    now = datetime.now()
+    ct = kt.krx_close_time(today_str)
+    if now.strftime("%Y%m%d") != today_str or (now.hour, now.minute) < (ct.hour, ct.minute + 1):
+        return                               # 장 시작 전이거나 종가 잔고 반영 전
+    st = _load_json(_cs_exec_path(today_str), None)
+    if not isinstance(st, dict) or st.get("date") != today_str:
+        st = {"date": today_str, "id": "", "codes": {}, "done": False}
+    if st.get("id") == cmd["id"] and st.get("done"):
+        return
+    if st.get("id") != cmd["id"]:            # 마감 직전 명령이 집행 틱을 못 탐
+        st.update(id=cmd["id"], done=True)
+        _save_json(_cs_exec_path(today_str), st)
+        if not cmd.get("cancel"):
+            _send_owner("💳 신용매도 — 장마감 전에 시작하지 못했습니다(주문 안 냄). 자동매수는 정지 상태입니다(/매수재개).")
+        return
+    tm = _cs_holdings()
+    if tm is None:
+        return                               # 다음 틱 재시도
+    lines, left_total = [], 0
+    for code, cs in st["codes"].items():
+        held = sum(int(x["qty"]) for x in tm.get(code, []) if _is_credit_tranche(x))
+        if held < cs["held_seen"]:
+            cs["sold"] += cs["held_seen"] - held
+        cs["held_seen"] = held
+        cs["open_orders"] = []
+        left_total += held
+        lines.append(f"  · {cs.get('name', '')}({code}) 매도 {int(cs['sold']):,}주 · 신용 잔여 {held:,}주")
+    st["done"] = True
+    _save_json(_cs_exec_path(today_str), st)
+    head = "🏁 신용매도 장마감 결과 — 전량 매도" if left_total == 0 else f"🏁 신용매도 장마감 결과 — 미매도 {left_total:,}주 남음"
+    tail = ("자동매수는 아직 정지 상태입니다(다음 거래일에도 유지) — /매수재개" if not trade_switches.get("buy")
+            else "자동매수는 켜져 있습니다")
+    _send_owner("\n".join([head] + lines + [tail]))
+
+
+def _credit_sell_tick(today_str):
+    if not getattr(secrets, "AUTO_SELL_ENABLED", False):
+        return
+    if not kt.is_market_open():
+        _credit_sell_close_report(today_str)
+        return
+    cmd = _load_json(_cs_cmd_path(today_str), None)
+    if not isinstance(cmd, dict) or cmd.get("date") != today_str or not cmd.get("id"):
+        return
+    st = _load_json(_cs_exec_path(today_str), None)
+    if not isinstance(st, dict) or st.get("date") != today_str:
+        st = {"date": today_str, "id": "", "codes": {}, "done": False}
+    if st.get("id") == cmd["id"] and st.get("done"):
+        return
+
+    report = []
+    if st.get("id") != cmd["id"]:            # 새 명령(재산정·취소) → 이전 미체결부터 정리
+        if not _cs_cancel_orders(st, report):
+            _save_json(_cs_exec_path(today_str), st)
+            if report:
+                _send_owner("💳 신용매도\n" + "\n".join(report))
+            return
+        if cmd.get("cancel"):
+            # 추적 못 한 주문(응답 타임아웃 등)이 있을 수 있어 실제 미체결을 대조해 '없음'을 단정하지 않음(임의 취소는 안 함)
+            warn = []
+            for code, cs in (st.get("codes") or {}).items():
+                opens = kt.fetch_open_sell_orders(code, strict=True)
+                if opens is not None:        # 방금 취소한 주문이 조회에 잠깐 남아 있어도 경고하지 않음
+                    opens = [x for x in opens if x["order_no"] not in set(st.get("cancelled") or [])]
+                if opens is None:
+                    warn.append(f"⚠️ {cs.get('name', '')}({code}) 미체결 조회 실패 — HTS 확인 필요")
+                elif opens:
+                    warn.append(f"⚠️ {cs.get('name', '')}({code}) 매도 미체결 {sum(x['remaining_qty'] for x in opens):,}주 남음"
+                                " — 자동매도·수기 주문일 수 있어 그대로 둠, HTS 확인")
+            st.update(id=cmd["id"], done=True, codes=st.get("codes") or {})
+            _save_json(_cs_exec_path(today_str), st)
+            _send_owner("\n".join([("💳 신용매도 취소 완료" if warn else "💳 신용매도 취소 완료 — 남은 주문 없음")] + report + warn +
+                                  ["자동매수는 정지 상태입니다. 다시 사려면 /매수재개"]))
+            return
+        st = {"date": today_str, "id": cmd["id"], "codes": {}, "done": False}
+
+    tm = _cs_holdings()
+    if tm is None:                           # 실패·빈 응답을 '잔고 0'으로 오판하지 않음
+        return
+    prices, names = cmd.get("prices") or {}, cmd.get("names") or {}
+    auction = _is_closing_auction()
+    work, all_done = [], True
+    for code, px in prices.items():
+        code = _fmt(code)
+        poss = [p for p in tm.get(code, []) if _is_credit_tranche(p)]
+        held = sum(int(p["qty"]) for p in poss)
+        cs = st["codes"].get(code)
+        if cs is None:
+            cs = st["codes"][code] = {"name": names.get(code, ""), "price": int(px), "start": held,
+                                      "held_seen": held, "sold": 0, "open_orders": [], "retry": {}}
+        if held < cs["held_seen"]:
+            d = cs["held_seen"] - held
+            cs["sold"] += d
+            report.append(f"✅ 신용매도 체결 {cs['name']}({code}) -{d}주 → 신용 잔여 {held}주")
+        cs["held_seen"] = held
+        if held > 0 or cs.get("open_orders"):
+            all_done = False
+            work.append((code, poss, held, cs))
+
+    # 미체결 해소가 필요한 종목 먼저, 나머지는 돌아가며 MAX_CODES 까지(유량 보호)
+    busy = [w for w in work if w[3].get("open_orders")]
+    idle = [w for w in work if not w[3].get("open_orders")]
+    if idle:
+        k = _cs_turn[0] % len(idle)
+        idle = idle[k:] + idle[:k]
+        _cs_turn[0] += max(1, MAX_CODES - len(busy))
+    now = time.time()
+    todo = busy + idle
+    if auction:
+        # 동시호가: 기존 주문은 유지하고, 아직 주문 안 된 매매가능 트랜치가 있는 종목만 슬롯 사용
+        todo = [w for w in work if any(int(x.get("sell_possible_qty", 0) or 0) > 0
+                                       and now >= float(w[3]["retry"].get(_close_key(x), 0) or 0) for x in w[1])]
+    for code, poss, held, cs in todo[:MAX_CODES]:
+        name, px = cs["name"], int(cs["price"])
+        if cs.get("open_orders") and not auction:
+            opens = kt.fetch_open_sell_orders(code, strict=True)
+            if opens is None:
+                continue                     # 조회 실패 → 추적 유지, 다음 틱
+            left = []
+            for od in cs["open_orders"]:
+                mine = next((x for x in opens if x["order_no"] == od.get("no")), None)
+                if mine is not None and mine.get("remaining_qty", 0) > 0:
+                    if not kt.cancel_order(od["no"], code, mine["remaining_qty"], od.get("loan_dt", ""), credit=True):
+                        left.append(od)
+            cs["open_orders"] = left
+            continue                         # 보유 반영 1틱 대기
+        sellable = sorted([p for p in poss if int(p.get("sell_possible_qty", 0) or 0) > 0],
+                          key=lambda p: str(p.get("loan_dt") or ""))
+        if not sellable:
+            continue
+        if auction:
+            rem = 10 ** 12
+            best = 0
+        else:
+            rem, best = kt.bid_qty_at_or_above(code, px)
+            if rem < 1:
+                _log_once(f"csell:{code}", f"  ⏳ 신용매도 {name}({code}) 기준가 {px:,} > 매수최우선 {best:,} — 호가대기")
+                if not cs.get("wait_noted"):
+                    cs["wait_noted"] = True
+                    report.append(f"⏳ 신용매도 호가대기 {name}({code}) 기준가 {px:,}원 > 매수최우선 {best:,}원"
+                                  " — 더 낮춰 팔려면 /신용매도 → 확인")
+                continue
+        for p in sellable:
+            key = _close_key(p)
+            if now < float(cs["retry"].get(key, 0) or 0):
+                continue
+            qty = min(int(p["sell_possible_qty"]), rem)
+            if qty < 1:
+                break
+            res = kt.place_sell_order(code, qty, px, p.get("loan_dt", ""), p.get("crd_type", "03"),
+                                      stex="KRX" if auction else "SOR")
+            if res and res.get("return_code") == 0:
+                cs["open_orders"].append({"no": res.get("ord_no", "?"), "qty": qty, "price": px,
+                                          "loan_dt": p.get("loan_dt", "")})
+                rem -= qty
+                if auction:
+                    cs["retry"][key] = now + 8   # 잔고 매매가능수량 반영 지연 → 같은 트랜치 중복 발주 방지
+                _save_json(_cs_exec_path(today_str), st)   # 주문번호 즉시 저장(재시작해도 취소·추적 가능)
+                report.append(f"🔴 신용매도 {name}({code}) {qty}주×{px:,}원"
+                              + (" — 종가 체결 대기" if auction else f" (매수최우선 {best:,})"))
+            else:
+                cs["retry"][key] = now + CS_RETRY_SEC
+                err = (res or {}).get("return_msg", "응답 없음")
+                if cs.get("last_err") != err:
+                    cs["last_err"] = err
+                    report.append(f"❌ 신용매도 실패 {name}({code}) {qty}주: {err} — {CS_RETRY_SEC}초 후 재시도")
+
+    if all_done:
+        st["done"] = True
+        total = sum(int(c.get("sold", 0)) for c in st["codes"].values())
+        report.append(f"🏁 신용매도 완료 — {len(st['codes'])}종목 {total:,}주. 자동매수는 정지 상태(/매수재개 로 재개)")
+    _save_json(_cs_exec_path(today_str), st)
+    if report:
+        _send_owner("💳 신용매도\n" + "\n".join(report))
+
+
 # ── 장마감 후: 동시호가 주문 체결 확인·알림(1회) ────────────────────────────
 def _maybe_post_close_report(today_str, now=None):
     """15:30 종가 단일가 체결 확인. 동시호가에 유지한 매수/매도 주문(+종가 시장가 매도)의
@@ -1805,6 +2340,7 @@ def run_forever():
                     st = "정규장 외(매매 안 함·참고만)"
                 _log(f"💓 execution_monitor 대기/감시 중 · {st}")
                 last_beat = now
+            kt.invalidate_holdings_cache()    # (2026-11-27) 루프마다 잔고 새로 — 이 루프 안에서만 공유
             _maybe_post_close_report(today)   # 장마감 후 동시호가 주문 체결 결과 1회 알림(NXT 애프터 틱보다 먼저 — 체결 판정 기준 보존)
             _tick(today)          # 매수 sweep (KRX 정규장에만 동작)
             _tick(today, "NXT")   # (2026-11-09) NXT 애프터 신용매수 (15:35~19:55, 스위치 nxt_buy)
@@ -1812,6 +2348,10 @@ def run_forever():
             _sell_tick(today)     # 매도 sweep (KRX 정규장에만 동작)
         except Exception as e:
             print(f"   ⚠️ tick 오류: {e}")
+        try:
+            _credit_sell_tick(datetime.now().strftime("%Y%m%d"))   # (2026-11-23) /신용매도 — 다른 틱 오류와 독립
+        except Exception as e:
+            print(f"   ⚠️ 신용매도 tick 오류: {e}")
         # 다음 틱까지 대기 — 상한가 잠김 보류 종목이 있으면 그 종목만 1초 간격으로 감시
         deadline = time.time() + POLL_SEC
         while True:

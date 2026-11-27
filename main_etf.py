@@ -336,6 +336,31 @@ def backup_source_data(source_dir, date_str, subdir_name):
     except Exception as e:
         print(f"   ⚠️ 백업 중 오류 발생: {e}")
 
+    prune_old_backups()
+
+
+# [추가 2026-11-26] Backup 보관 기간 관리: 최근 N개 날짜 폴더만 남기고 삭제
+BACKUP_KEEP_DAYS = 3
+
+
+def prune_old_backups(keep_days=BACKUP_KEEP_DAYS):
+    """Backup 폴더에서 최근 keep_days개 날짜(YYYYMMDD) 폴더만 남기고 나머지를 삭제합니다."""
+    backup_base = os.path.join(secrets.LOCAL_DATA_PATH, "Backup")
+    if not os.path.isdir(backup_base):
+        return
+    try:
+        dated = sorted(
+            d for d in os.listdir(backup_base)
+            if len(d) == 8 and d.isdigit() and os.path.isdir(os.path.join(backup_base, d))
+        )
+        old = dated[:-keep_days] if len(dated) > keep_days else []
+        for d in old:
+            shutil.rmtree(os.path.join(backup_base, d), ignore_errors=True)
+        if old:
+            print(f"   🧹 오래된 백업 {len(old)}개 폴더 삭제 (최근 {keep_days}일치 유지)")
+    except Exception as e:
+        print(f"   ⚠️ 오래된 백업 정리 중 오류: {e}")
+
 
 # ====== 메인 루프 ======
 if __name__ == "__main__":
